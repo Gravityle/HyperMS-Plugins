@@ -1,0 +1,254 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:DoubanPlugin",
+  "plugin": {
+    "id": "douban",
+    "name": "豆瓣",
+    "kind": "poster_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video"
+    ],
+    "resource_types": [],
+    "capabilities": [
+      "recommendation",
+      "image_request"
+    ],
+    "config_fields": []
+  },
+  "descriptors": {
+    "sources": [
+      {
+        "key": "douban-tv",
+        "label": "豆瓣热门剧集",
+        "plugin_id": "douban",
+        "media_type": "tv",
+        "filters": [
+          {
+            "key": "category",
+            "label": "分类",
+            "type": "select",
+            "default": "tv",
+            "options": [
+              {
+                "key": "tv",
+                "label": "剧集"
+              },
+              {
+                "key": "show",
+                "label": "综艺"
+              }
+            ]
+          },
+          {
+            "key": "type_name",
+            "label": "范围",
+            "type": "select",
+            "default": "tv",
+            "options": [
+              {
+                "key": "tv",
+                "label": "综合剧集"
+              },
+              {
+                "key": "tv_domestic",
+                "label": "国产剧"
+              },
+              {
+                "key": "tv_american",
+                "label": "欧美剧"
+              },
+              {
+                "key": "tv_japanese",
+                "label": "日剧"
+              },
+              {
+                "key": "tv_korean",
+                "label": "韩剧"
+              },
+              {
+                "key": "tv_animation",
+                "label": "动画"
+              },
+              {
+                "key": "tv_documentary",
+                "label": "纪录片"
+              }
+            ],
+            "options_by": {
+              "field": "category",
+              "values": {
+                "tv": [
+                  {
+                    "key": "tv",
+                    "label": "综合剧集"
+                  },
+                  {
+                    "key": "tv_domestic",
+                    "label": "国产剧"
+                  },
+                  {
+                    "key": "tv_american",
+                    "label": "欧美剧"
+                  },
+                  {
+                    "key": "tv_japanese",
+                    "label": "日剧"
+                  },
+                  {
+                    "key": "tv_korean",
+                    "label": "韩剧"
+                  },
+                  {
+                    "key": "tv_animation",
+                    "label": "动画"
+                  },
+                  {
+                    "key": "tv_documentary",
+                    "label": "纪录片"
+                  }
+                ],
+                "show": [
+                  {
+                    "key": "show",
+                    "label": "综合综艺"
+                  },
+                  {
+                    "key": "show_domestic",
+                    "label": "国内综艺"
+                  },
+                  {
+                    "key": "show_foreign",
+                    "label": "国外综艺"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "key": "genre",
+            "label": "类型关键词",
+            "type": "text",
+            "default": ""
+          },
+          {
+            "key": "year",
+            "label": "年份",
+            "type": "number",
+            "min": 1888,
+            "max": 2100,
+            "step": 1
+          },
+          {
+            "key": "min_rating",
+            "label": "最低评分",
+            "type": "number",
+            "min": 0,
+            "max": 10,
+            "step": 0.1
+          },
+          {
+            "key": "region",
+            "label": "地区关键词",
+            "type": "text",
+            "default": ""
+          }
+        ],
+        "filter_note": "分类与范围由豆瓣加载；类型关键词、年份、最低评分及地区关键词仅筛选当前页，可能出现空页。不支持排序。"
+      },
+      {
+        "key": "douban-movie",
+        "label": "豆瓣热门电影",
+        "plugin_id": "douban",
+        "media_type": "movie",
+        "filters": [
+          {
+            "key": "category",
+            "label": "分类",
+            "type": "select",
+            "default": "热门",
+            "options": [
+              {
+                "key": "热门",
+                "label": "热门"
+              },
+              {
+                "key": "最新",
+                "label": "最新"
+              },
+              {
+                "key": "豆瓣高分",
+                "label": "豆瓣高分"
+              },
+              {
+                "key": "冷门佳片",
+                "label": "冷门佳片"
+              }
+            ]
+          },
+          {
+            "key": "type_name",
+            "label": "范围",
+            "type": "select",
+            "default": "全部",
+            "options": [
+              {
+                "key": "全部",
+                "label": "全部"
+              },
+              {
+                "key": "华语",
+                "label": "华语"
+              },
+              {
+                "key": "欧美",
+                "label": "欧美"
+              },
+              {
+                "key": "韩国",
+                "label": "韩国"
+              },
+              {
+                "key": "日本",
+                "label": "日本"
+              }
+            ]
+          },
+          {
+            "key": "genre",
+            "label": "类型关键词",
+            "type": "text",
+            "default": ""
+          },
+          {
+            "key": "year",
+            "label": "年份",
+            "type": "number",
+            "min": 1888,
+            "max": 2100,
+            "step": 1
+          },
+          {
+            "key": "min_rating",
+            "label": "最低评分",
+            "type": "number",
+            "min": 0,
+            "max": 10,
+            "step": 0.1
+          },
+          {
+            "key": "region",
+            "label": "地区关键词",
+            "type": "text",
+            "default": ""
+          }
+        ],
+        "filter_note": "分类与范围由豆瓣加载；类型关键词、年份、最低评分及地区关键词仅筛选当前页，可能出现空页。不支持排序。"
+      }
+    ],
+    "resource_sources": [],
+    "metadata_sources": [],
+    "default_source": "douban-tv"
+  }
+}

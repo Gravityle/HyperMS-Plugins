@@ -1,0 +1,76 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:PanSouPlugin",
+  "plugin": {
+    "id": "pansou",
+    "name": "盘搜",
+    "kind": "resource_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [
+      "115",
+      "quark",
+      "alipan",
+      "baidu",
+      "tianyi",
+      "uc",
+      "123",
+      "xunlei",
+      "mobile",
+      "pikpak",
+      "guangya",
+      "magnet",
+      "ed2k"
+    ],
+    "capabilities": [
+      "resource_search"
+    ],
+    "config_fields": [
+      {
+        "key": "api_url",
+        "label": "PanSou API 地址",
+        "type": "text",
+        "default": "",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "BasicAuth 用户名",
+        "type": "text",
+        "default": "",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "BasicAuth 密码",
+        "type": "password",
+        "default": "",
+        "sensitive": true
+      }
+    ]
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [
+      {
+        "key": "pansou",
+        "label": "盘搜",
+        "plugin_id": "pansou",
+        "configured": false,
+        "pagination": "none",
+        "supports_cloud_types": true,
+        "default_limit": 50,
+        "max_limit": 300
+      }
+    ],
+    "metadata_sources": [],
+    "default_source": ""
+  }
+}

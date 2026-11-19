@@ -1,0 +1,43 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:QuarkPlugin",
+  "plugin": {
+    "id": "quark",
+    "name": "夸克网盘",
+    "kind": "drive_adapter",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [
+      "quark"
+    ],
+    "capabilities": [
+      "drive_read",
+      "drive_index",
+      "drive_login",
+      "link_recognition",
+      "linked_share_read",
+      "owned_file_resource"
+    ],
+    "config_fields": []
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [],
+    "metadata_sources": [],
+    "default_source": "",
+    "drive_adapters": [
+      {
+        "key": "quark",
+        "name": "夸克网盘",
+        "plugin_id": "quark"
+      }
+    ]
+  }
+}

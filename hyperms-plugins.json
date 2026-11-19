@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "name": "HyperMS 官方插件集",
+    "description": "HyperMS 官方可独立安装与零残留卸载的官方插件源码仓库（涵盖海报推荐源、数据搜索源、媒体服务器与网盘适配器）",
+    "author": "HyperMS 官方"
+  },
+  "plugins": [
+    {
+      "id": "douban",
+      "name": "豆瓣",
+      "kind": "poster_source",
+      "version": "1.0.0",
+      "path": "plugins/douban",
+      "description": "豆瓣热门电影、剧集、综艺与片单推荐来源",
+      "content_types": ["video"],
+      "resource_types": [],
+      "capabilities": ["recommendation", "image_request"]
+    },
+    {
+      "id": "tmdb",
+      "name": "TMDB",
+      "kind": "poster_source",
+      "version": "1.0.0",
+      "path": "plugins/tmdb",
+      "description": "TMDB 推荐列表与影视元数据只读适配器",
+      "content_types": ["video"],
+      "resource_types": [],
+      "capabilities": ["recommendation", "image_request", "metadata_search"]
+    },
+    {
+      "id": "pansou",
+      "name": "盘搜",
+      "kind": "resource_source",
+      "version": "1.0.0",
+      "path": "plugins/pansou",
+      "description": "PanSou 网盘及磁力/ED2K 资源聚合搜索源",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": [
+        "115",
+        "quark",
+        "alipan",
+        "baidu",
+        "tianyi",
+        "uc",
+        "123",
+        "xunlei",
+        "mobile",
+        "pikpak",
+        "guangya",
+        "magnet",
+        "ed2k"
+      ],
+      "capabilities": ["resource_search"]
+    },
+    {
+      "id": "emby",
+      "name": "Emby",
+      "kind": "media_server",
+      "version": "1.0.0",
+      "path": "plugins/emby",
+      "description": "Emby 媒体服务器连接、媒体库与计数适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": [],
+      "capabilities": ["media_server_connection"]
+    },
+    {
+      "id": "jellyfin",
+      "name": "Jellyfin",
+      "kind": "media_server",
+      "version": "1.0.0",
+      "path": "plugins/jellyfin",
+      "description": "Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": [],
+      "capabilities": ["media_server_connection"]
+    },
+    {
+      "id": "feiniu",
+      "name": "飞牛影视",
+      "kind": "media_server",
+      "version": "1.0.0",
+      "path": "plugins/feiniu",
+      "description": "飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": [],
+      "capabilities": ["media_server_connection"]
+    },
+    {
+      "id": "jiyingshi",
+      "name": "极影视",
+      "kind": "media_server",
+      "version": "1.0.0",
+      "path": "plugins/jiyingshi",
+      "description": "极影视（UGREEN/NAS 极空间影视服务）连接与媒体库适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": [],
+      "capabilities": ["media_server_connection"]
+    },
+    {
+      "id": "p115",
+      "name": "115网盘",
+      "kind": "drive_adapter",
+      "version": "1.0.0",
+      "path": "plugins/p115",
+      "description": "115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": ["115", "magnet", "ed2k"],
+      "capabilities": [
+        "drive_read",
+        "drive_index",
+        "drive_login",
+        "link_recognition",
+        "linked_share_read",
+        "owned_file_resource"
+      ]
+    },
+    {
+      "id": "quark",
+      "name": "夸克网盘",
+      "kind": "drive_adapter",
+      "version": "1.0.0",
+      "path": "plugins/quark",
+      "description": "夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": ["quark"],
+      "capabilities": [
+        "drive_read",
+        "drive_index",
+        "drive_login",
+        "link_recognition",
+        "linked_share_read",
+        "owned_file_resource"
+      ]
+    },
+    {
+      "id": "guangya",
+      "name": "光鸭网盘",
+      "kind": "drive_adapter",
+      "version": "1.0.0",
+      "path": "plugins/guangya",
+      "description": "光鸭网盘目录读取、分享浏览、转存与链接识别适配器",
+      "content_types": ["video", "anime", "music", "novel", "book"],
+      "resource_types": ["guangya"],
+      "capabilities": [
+        "drive_read",
+        "drive_index",
+        "drive_login",
+        "link_recognition",
+        "linked_share_read",
+        "owned_file_resource"
+      ]
+    }
+  ]
+}

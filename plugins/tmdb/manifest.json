@@ -1,0 +1,94 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:TMDBPlugin",
+  "plugin": {
+    "id": "tmdb",
+    "name": "TMDB",
+    "kind": "poster_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video"
+    ],
+    "resource_types": [],
+    "capabilities": [
+      "recommendation",
+      "image_request",
+      "metadata_search"
+    ],
+    "config_fields": [
+      {
+        "key": "api_key",
+        "label": "TMDB API Key（可选）",
+        "type": "password",
+        "sensitive": true
+      }
+    ]
+  },
+  "descriptors": {
+    "sources": [
+      {
+        "key": "tmdb-editor-picks",
+        "label": "TMDB 编辑精选",
+        "plugin_id": "tmdb",
+        "media_type": "all",
+        "filters": [],
+        "filter_note": "未配置 API Key，使用公开列表，暂不支持筛选。编辑精选使用正在播出的剧集列表。"
+      },
+      {
+        "key": "tmdb-movie-hot",
+        "label": "TMDB 热门电影",
+        "plugin_id": "tmdb",
+        "media_type": "movie",
+        "filters": [],
+        "filter_note": "未配置 API Key，使用公开列表，暂不支持筛选。编辑精选使用正在播出的剧集列表。"
+      },
+      {
+        "key": "tmdb-tv-hot",
+        "label": "TMDB 热门剧集",
+        "plugin_id": "tmdb",
+        "media_type": "tv",
+        "filters": [],
+        "filter_note": "未配置 API Key，使用公开列表，暂不支持筛选。编辑精选使用正在播出的剧集列表。"
+      },
+      {
+        "key": "tmdb-movie-top",
+        "label": "TMDB 高分电影",
+        "plugin_id": "tmdb",
+        "media_type": "movie",
+        "filters": [],
+        "filter_note": "未配置 API Key，使用公开列表，暂不支持筛选。编辑精选使用正在播出的剧集列表。"
+      },
+      {
+        "key": "tmdb-tv-top",
+        "label": "TMDB 高分剧集",
+        "plugin_id": "tmdb",
+        "media_type": "tv",
+        "filters": [],
+        "filter_note": "未配置 API Key，使用公开列表，暂不支持筛选。编辑精选使用正在播出的剧集列表。"
+      }
+    ],
+    "resource_sources": [],
+    "metadata_sources": [
+      {
+        "schema_version": 1,
+        "key": "tmdb",
+        "plugin_id": "tmdb",
+        "label": "TMDB",
+        "namespace": "tmdb",
+        "supported_media_types": [
+          "movie",
+          "tv"
+        ],
+        "capabilities": [
+          "search",
+          "details"
+        ],
+        "configured": false,
+        "default_limit": 20,
+        "max_limit": 100
+      }
+    ],
+    "default_source": "tmdb-editor-picks"
+  }
+}

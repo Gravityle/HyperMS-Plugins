@@ -1,0 +1,47 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:EmbyPlugin",
+  "plugin": {
+    "id": "emby",
+    "name": "Emby",
+    "kind": "media_server",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [],
+    "capabilities": [
+      "media_server_connection"
+    ],
+    "encrypted_config_fields": [
+      "api_key"
+    ],
+    "config_fields": [
+      {
+        "key": "base_url",
+        "label": "Emby 服务地址",
+        "type": "text",
+        "default": "",
+        "sensitive": false
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "type": "password",
+        "default": "",
+        "sensitive": true
+      }
+    ]
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [],
+    "metadata_sources": [],
+    "default_source": ""
+  }
+}

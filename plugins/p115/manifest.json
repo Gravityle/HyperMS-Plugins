@@ -1,0 +1,45 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:P115Plugin",
+  "plugin": {
+    "id": "p115",
+    "name": "115网盘",
+    "kind": "drive_adapter",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [
+      "115",
+      "magnet",
+      "ed2k"
+    ],
+    "capabilities": [
+      "drive_read",
+      "drive_index",
+      "drive_login",
+      "link_recognition",
+      "linked_share_read",
+      "owned_file_resource"
+    ],
+    "config_fields": []
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [],
+    "metadata_sources": [],
+    "default_source": "",
+    "drive_adapters": [
+      {
+        "key": "115",
+        "name": "115网盘",
+        "plugin_id": "p115"
+      }
+    ]
+  }
+}
