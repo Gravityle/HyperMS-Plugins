@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from hms.auth import AppError
-from hms.plugins.contracts import select_filter as _select
+from hms.sdk.v1.discovery import select_filter as _select
+from hms.sdk.v1.errors import AppError
 
 SOURCE_NAMES = {"douban-tv": "豆瓣热门剧集", "douban-movie": "豆瓣热门电影"}
 BASE_URL = "https://m.douban.com/rexxar/api/v2/subject/recent_hot/"
@@ -266,6 +266,7 @@ class DoubanPlugin:
     kind = "poster_source"
     version = "1.0.0"
     type_contract_version = 1
+    sdk_version = 1
     content_types = ("video",)
     resource_types = ()
     capabilities = ("recommendation", "image_request")

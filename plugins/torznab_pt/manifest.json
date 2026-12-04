@@ -1,0 +1,83 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:TorznabPTPlugin",
+  "plugin": {
+    "id": "torznab_pt",
+    "name": "Torznab / PT 站点",
+    "kind": "resource_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "sdk_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "book"
+    ],
+    "resource_types": [
+      "torrent",
+      "magnet"
+    ],
+    "capabilities": [
+      "resource_search",
+      "host_http"
+    ],
+    "config_fields": [
+      {
+        "key": "site_name",
+        "label": "站点名称",
+        "type": "text",
+        "sensitive": false,
+        "default": "PT 站点"
+      },
+      {
+        "key": "api_url",
+        "label": "Torznab / 搜索接口地址",
+        "type": "text",
+        "sensitive": false,
+        "default": ""
+      },
+      {
+        "key": "api_key",
+        "label": "API Key / Passkey",
+        "type": "password",
+        "sensitive": true
+      },
+      {
+        "key": "cookie",
+        "label": "站点 Cookie（可选）",
+        "type": "password",
+        "sensitive": true
+      },
+      {
+        "key": "download_mode",
+        "label": "载荷交付模式（blob 或 uri）",
+        "type": "text",
+        "sensitive": false,
+        "default": "blob"
+      }
+    ],
+    "encrypted_config_fields": [
+      "api_key",
+      "cookie"
+    ]
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [
+      {
+        "key": "torznab_pt.feed",
+        "label": "PT 站点",
+        "plugin_id": "torznab_pt",
+        "configured": false,
+        "pagination": "page",
+        "supports_cloud_types": false,
+        "supports_resolve": true,
+        "default_limit": 50,
+        "max_limit": 100
+      }
+    ],
+    "metadata_sources": [],
+    "default_source": ""
+  }
+}

@@ -7,6 +7,7 @@
     "kind": "poster_source",
     "version": "1.0.0",
     "type_contract_version": 1,
+    "sdk_version": 1,
     "content_types": [
       "video"
     ],

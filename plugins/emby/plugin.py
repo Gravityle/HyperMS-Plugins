@@ -7,16 +7,36 @@ from urllib.parse import quote
 
 import httpx
 
-from hms.auth import AppError
-from hms.media_servers.contracts import ConnectionStatus
-from hms.media_servers.count_contracts import ServerCounts, parse_counts
-from hms.media_servers.library_contracts import LibraryItem, LibraryPage
-from hms.media_servers.library_count_contracts import LibraryItemCount
-from hms.media_servers.refresh_contracts import LibraryRefreshResult, validate_refresh_library_id
-from hms.media_servers.wire import _close, _parse, validate_base_url as _validate_base_url
+from hms.sdk.v1.errors import AppError
+from hms.sdk.v1.media_servers import (
+    ConnectionStatus,
+    LibraryItem,
+    LibraryItemCount,
+    LibraryPage,
+    LibraryRefreshResult,
+    SeriesEpisodesQuery,
+    SeriesEpisodesResult,
+    ServerCounts,
+    close_resource as _close,
+    coerce_series_episodes_query,
+    extract_candidate_tmdb_id,
+    normalize_and_dedupe_episodes,
+    parse_counts,
+    parse_json_payload as _parse,
+    select_matching_series_candidate,
+    series_search_terms,
+    validate_base_url as _validate_base_url,
+    validate_refresh_library_id,
+)
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 10.0
+SERIES_EPISODE_PAGE_LIMIT = 200
+MAX_SERIES_EPISODE_PAGES = 5
+SERIES_EPISODE_FIELDS = (
+    'ProviderIds,PremiereDate,IndexNumber,ParentIndexNumber,IndexNumberEnd,'
+    'SeasonNumber,EpisodeNumber,Path,FileName,SeriesId,SeriesName,SeasonId'
+)
 
 
 def validate_base_url(value: str, *, allow_empty: bool = False) -> None:
@@ -353,6 +373,188 @@ class EmbyConnectionAdapter:
         finally:
             await _close(response, sys.exception())
 
+    async def series_episodes(
+        self,
+        query: SeriesEpisodesQuery | dict,
+        *,
+        season_number: int | None = None,
+    ) -> SeriesEpisodesResult:
+        if self._closed:
+            raise RuntimeError('Connection adapter is closed')
+        parsed_query = coerce_series_episodes_query(query, season_number=season_number)
+        async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+            if self._client is not None:
+                return await self._read_series_episodes(self._client, parsed_query)
+            client = httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                                       timeout=REQUEST_TIMEOUT_SECONDS)
+            try:
+                return await self._read_series_episodes(client, parsed_query)
+            finally:
+                await _close(client, sys.exception())
+
+    async def _get_json_dict(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict | None = None,
+        allow_404: bool = False,
+    ) -> dict | None:
+        request = httpx.Request('GET', url, params=params, headers={
+            'X-Emby-Token': self._api_key,
+            'Accept': 'application/json',
+            'Accept-Encoding': 'identity',
+            'User-Agent': 'HyperMS/EmbyConnection',
+        }, extensions={'timeout': httpx.Timeout(REQUEST_TIMEOUT_SECONDS).as_dict()})
+        response = await client.send(request, stream=True, auth=None, follow_redirects=False)
+        try:
+            if allow_404 and response.status_code == 404:
+                return None
+            if response.status_code == 401:
+                raise RuntimeError('Emby authentication failed')
+            if response.status_code == 403:
+                raise RuntimeError('Emby access forbidden')
+            if response.status_code != 200:
+                raise RuntimeError(f'Emby upstream HTTP {response.status_code}')
+            if (response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json'
+                    or response.headers.get('content-encoding', 'identity').strip().lower() != 'identity'):
+                raise ValueError('Invalid Emby content header')
+            declared = response.headers.get('content-length')
+            if declared is not None and (not declared.isascii() or not declared.isdigit()
+                                          or len(declared) > 12 or int(declared) > MAX_RESPONSE_BYTES):
+                raise ValueError('Invalid Emby content length')
+            content = bytearray()
+            async for chunk in response.stream:
+                if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise ValueError('Emby response exceeded budget')
+                content.extend(chunk)
+            if not content:
+                raise ValueError('Empty Emby JSON response')
+            parsed = _parse(content)
+            if not isinstance(parsed, dict):
+                raise ValueError('Invalid Emby JSON object')
+            return parsed
+        finally:
+            await _close(response, sys.exception())
+
+    async def _read_series_episodes(
+        self,
+        client: httpx.AsyncClient,
+        query: SeriesEpisodesQuery,
+    ) -> SeriesEpisodesResult:
+        terms = series_search_terms(query)
+        if not terms:
+            return SeriesEpisodesResult(matched=False)
+        prefix = self._base_url if self._base_url.endswith('/emby') else f'{self._base_url}/emby'
+        items_url = f'{prefix}/Items'
+
+        candidates: list[dict] = []
+        seen_ids: set[str] = set()
+        for term in terms:
+            payload = await self._get_json_dict(
+                client,
+                items_url,
+                params={
+                    'Recursive': 'true',
+                    'SearchTerm': term,
+                    'IncludeItemTypes': 'Series',
+                    'Fields': 'ProviderIds,OriginalTitle,ProductionYear,ParentId,ChildCount,RecursiveItemCount',
+                    'Limit': 20,
+                },
+            )
+            raw_list = (payload.get('Items') or payload.get('items')) if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                for entry in raw_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get('Id') or entry.get('id') or extract_candidate_tmdb_id(entry) or len(candidates)).strip()
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        candidates.append(entry)
+
+        matched = select_matching_series_candidate(candidates, query)
+        if matched is None:
+            return SeriesEpisodesResult(matched=False)
+        series_id = str(matched.get('Id') or matched.get('id') or '').strip()
+        if (not series_id or len(series_id) > 256
+                or any(ord(c) < 32 or ord(c) == 127 or c in {'/', '\\', '?', '#'} for c in series_id)
+                or self._api_key in series_id
+                or self._base_url.casefold() in series_id.casefold()):
+            return SeriesEpisodesResult(matched=False)
+
+        raw_episodes: list[dict] = []
+        reported_total: int | None = None
+        shows_url = f"{prefix}/Shows/{quote(series_id, safe=':-_.~')}/Episodes"
+        start_index = 0
+        for _page in range(MAX_SERIES_EPISODE_PAGES):
+            page = await self._get_json_dict(
+                client,
+                shows_url,
+                params={
+                    'StartIndex': start_index,
+                    'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                    'Fields': SERIES_EPISODE_FIELDS,
+                },
+                allow_404=True,
+            )
+            if not isinstance(page, dict):
+                break
+            if reported_total is None and type(page.get('TotalRecordCount')) is int and page['TotalRecordCount'] >= 0:
+                reported_total = page['TotalRecordCount']
+            page_items = page.get('Items') if isinstance(page.get('Items'), list) else page.get('items')
+            if not isinstance(page_items, list) or not page_items:
+                break
+            raw_episodes.extend(item for item in page_items if isinstance(item, dict))
+            fetched = len(page_items)
+            start_index += fetched
+            if (reported_total is not None and start_index >= reported_total) or fetched < SERIES_EPISODE_PAGE_LIMIT:
+                break
+
+        if not raw_episodes:
+            fallback_page = await self._get_json_dict(
+                client,
+                items_url,
+                params={
+                    'ParentId': series_id,
+                    'Recursive': 'true',
+                    'IncludeItemTypes': 'Episode',
+                    'StartIndex': 0,
+                    'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                    'Fields': SERIES_EPISODE_FIELDS,
+                },
+                allow_404=True,
+            )
+            if isinstance(fallback_page, dict):
+                if reported_total is None and type(fallback_page.get('TotalRecordCount')) is int and fallback_page['TotalRecordCount'] >= 0:
+                    reported_total = fallback_page['TotalRecordCount']
+                fb_items = fallback_page.get('Items') if isinstance(fallback_page.get('Items'), list) else fallback_page.get('items')
+                if isinstance(fb_items, list):
+                    raw_episodes.extend(item for item in fb_items if isinstance(item, dict))
+
+        episodes = normalize_and_dedupe_episodes(
+            raw_episodes,
+            season_number=query.season_number,
+            secrets=(self._api_key, self._base_url),
+        )
+        ep_count = len(episodes)
+        if ep_count == 0 and query.season_number is None:
+            if reported_total is not None and reported_total > 0:
+                ep_count = reported_total
+            elif type(matched.get('RecursiveItemCount')) is int and matched['RecursiveItemCount'] > 0:
+                ep_count = matched['RecursiveItemCount']
+
+        cand_tmdb = extract_candidate_tmdb_id(matched) or query.tmdb_id
+        if self._api_key in cand_tmdb or self._base_url.casefold() in cand_tmdb.casefold():
+            cand_tmdb = ''
+
+        return SeriesEpisodesResult(
+            matched=True,
+            series_id=series_id,
+            tmdb_id=cand_tmdb,
+            episode_count=ep_count,
+            episodes=episodes,
+        )
+
 
 async def refresh_library(config: dict[str, str], library_id: str | None = None, *,
                           client: httpx.AsyncClient | None = None) -> LibraryRefreshResult:
@@ -368,9 +570,10 @@ class EmbyPlugin:
     id = 'emby'
     name = 'Emby'
     kind = 'media_server'
-    version = '1.0.0'
+    version = '1.0.2'
     type_contract_version = 1
-    content_types = ('video', 'anime', 'music', 'novel', 'book')
+    sdk_version = 1
+    content_types = ('video', 'anime', 'music')
     resource_types = ()
     capabilities = ('media_server_connection',)
     encrypted_config_fields = ('api_key',)
@@ -420,4 +623,8 @@ class EmbyPlugin:
 
     @staticmethod
     def refresh_adapter(base_url, api_key):
+        return EmbyConnectionAdapter(base_url, api_key)
+
+    @staticmethod
+    def series_episodes_adapter(base_url, api_key):
         return EmbyConnectionAdapter(base_url, api_key)

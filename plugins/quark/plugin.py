@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
@@ -16,31 +17,45 @@ import uuid
 import httpx
 from PIL import Image
 
-from hms.auth import AppError
-from hms.drives.contracts import DriveNode, IndexDrive, ReadDrive
-from hms.drives.file_contracts import FileResource, ReadFileResource
-from hms.drives.numeric_id_map import NumericIdMapper, global_numeric_mapper
-from hms.drives.read_budget import ReadBudget, ReadBudgetExceeded
-from hms.drives.registered_share_playback import RegisteredSharePlaybackContext, RegisteredShareResolution
-from hms.drives.share_contracts import BIGINT_MAX, MAX_TIMESTAMP, ReadShare, ShareInfo, ShareNode
-from hms.drives.share_playback_contracts import SharePlaybackResolution, _rebuild, rebuild_share_playback_context
-from hms.drives.transfer_errors import (
+from hms.sdk.v1.drives import (
+    BIGINT_MAX,
+    CONFLICT,
+    INVALID,
+    MAX_TIMESTAMP,
+    DriveNode,
+    FileResource,
+    IndexDrive,
+    LinkRecognitionError,
+    NumericIdMapper,
+    ReadBudget,
+    ReadBudgetExceeded,
+    ReadDrive,
+    ReadFileResource,
+    ReadShare,
+    RecognitionMatch,
+    RegisteredSharePlaybackContext,
+    RegisteredShareResolution,
+    ShareInfo,
+    ShareNode,
+    SharePlaybackResolution,
     TransferAlreadyReceived,
     TransferInputError,
     TransferRejected,
     TransferUncertain,
+    global_numeric_mapper,
+    playback_user_agent,
+    rebuild_context as _rebuild,
+    rebuild_share_playback_context,
 )
-from hms.playback_user_agent import playback_user_agent
-from hms.plugins.share_recognition_contracts import (
-    CONFLICT,
-    INVALID,
-    LinkRecognitionError,
-    RecognitionMatch,
-)
+from hms.sdk.v1.errors import AppError
 
 QUARK_LOGIN_APPS = frozenset({'web', 'android', 'ios'})
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+QUARK_MAX_PAGES = 200
+STOKEN_CACHE_TTL_SECONDS = 1800
+STOKEN_CACHE_MAX_SIZE = 1024
+QUARK_FID_CACHE_MAX_SIZE = 20000
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 QUARK_PC_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -883,6 +898,57 @@ async def verify_quark_cookie_account(
         raise AppError("夸克 Cookie 验证未通过或已失效，请检查后重试", 400, "ConfigurationError") from None
 
 
+def _set_bounded_cache(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _extract_quark_total(body: dict[str, Any], data: dict[str, Any]) -> int | None:
+    metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    for candidate in (metadata.get("_total"), data.get("total"), body.get("total")):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
+            return candidate
+    return None
+
+
+def _raise_for_quark_response(resp: httpx.Response, *, default_msg: str = "夸克网盘接口请求失败") -> dict[str, Any]:
+    if resp.status_code in (401, 403):
+        raise AppError("夸克网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+    body: Any = None
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    if resp.is_error:
+        if isinstance(body, dict):
+            code = body.get("code")
+            status = body.get("status")
+            msg = str(body.get("message") or body.get("msg") or "")
+            if code in (31001, 401, 403) or status in (401, 403) or any(tok in msg for tok in ("未登录", "过期", "失效")):
+                raise AppError("夸克网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+            if resp.status_code == 404 or code in (31002, 41008, 404) or status == 404 or "不存在" in msg:
+                raise AppError(msg or "夸克目录或资源不存在", 404, "NotFoundError")
+            raise AppError(msg or f"{default_msg}（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        if resp.status_code == 404:
+            raise AppError("夸克目录或资源不存在", 404, "NotFoundError")
+        raise AppError(f"{default_msg}（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+    if not isinstance(body, dict):
+        raise AppError(default_msg, 502, "ExternalServiceError")
+    code = body.get("code")
+    status = body.get("status")
+    if (code is not None and code not in (0, 200)) or (status is not None and status not in (0, 200)):
+        msg = str(body.get("message") or body.get("msg") or "")
+        if code in (31001, 401, 403) or status in (401, 403) or any(tok in msg for tok in ("未登录", "过期", "失效")):
+            raise AppError("夸克网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+        if code in (31002, 41008, 404) or status == 404 or "不存在" in msg:
+            raise AppError(msg or "夸克目录或资源不存在", 404, "NotFoundError")
+        raise AppError(msg or default_msg, 502, "ExternalServiceError")
+    return body
+
+
 class QuarkReadAdapter(_ClientOwner):
     """Adapter for reading and indexing Quark Cloud Drive directories."""
 
@@ -913,8 +979,7 @@ class QuarkReadAdapter(_ClientOwner):
         resp = await client.get(url, params=params, headers=headers)
         if self._read_budget is not None:
             self._read_budget.check()
-        resp.raise_for_status()
-        return resp.json()
+        return _raise_for_quark_response(resp, default_msg="读取夸克目录失败")
 
     async def browse(self, parent_id: str = "0") -> list[DriveNode]:
         if not re.fullmatch(r"0|[1-9][0-9]{0,24}", parent_id):
@@ -924,12 +989,13 @@ class QuarkReadAdapter(_ClientOwner):
         parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else self._path_cache.get(parent_id, "/")
 
         nodes: list[DriveNode] = []
+        seen_fids: set[str] = set()
         page = 1
         page_size = 50
 
         async with self as owner:
             assert owner._client is not None
-            while True:
+            for _ in range(QUARK_MAX_PAGES):
                 params = {
                     "pr": "ucpro",
                     "fr": "pc",
@@ -947,12 +1013,15 @@ class QuarkReadAdapter(_ClientOwner):
                 )
                 data = body.get("data") or {}
                 items = data.get("list") or []
-                total = data.get("total", len(items))
+                total = _extract_quark_total(body, data)
+                page_new = 0
 
                 for it in items:
                     raw_fid = str(it.get("fid", ""))
-                    if not raw_fid:
+                    if not raw_fid or raw_fid in seen_fids:
                         continue
+                    seen_fids.add(raw_fid)
+                    page_new += 1
                     num_fid = self._mapper.to_numeric_id(raw_fid)
                     name = _clean_text(it.get("file_name") or "未命名")
                     is_dir = bool(it.get("file_type") == 0 or it.get("dir") is True)
@@ -974,9 +1043,13 @@ class QuarkReadAdapter(_ClientOwner):
                     }
                     nodes.append(node)
 
-                if len(nodes) >= total or not items or len(items) < page_size:
+                if items and page_new == 0:
+                    raise AppError("夸克目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+                if not items or len(items) < page_size or (total is not None and len(nodes) >= total):
                     break
                 page += 1
+            else:
+                raise AppError("夸克目录分页超过上限，已中止读取", 502, "ExternalServiceError")
 
         return nodes
 
@@ -1020,7 +1093,7 @@ class QuarkReadAdapter(_ClientOwner):
                 "https://drive-pc.quark.cn/1/clouddrive/file/sort",
                 params,
             )
-            if body.get("code") not in (None, 0, 200) and body.get("status") not in (None, 0, 200):
+            if body.get("code") not in (None, 0, 200) or body.get("status") not in (None, 0, 200):
                 raise AppError("夸克目录不存在或无法访问", 404, "NotFoundError")
 
             if not meta or not meta.get("name") or name.startswith("dir_"):
@@ -1136,9 +1209,9 @@ class QuarkReadAdapter(_ClientOwner):
 class QuarkShareReader(_ClientOwner):
     """Adapter for reading public or access-code protected Quark shares."""
 
-    _stoken_cache: dict[tuple[str, str], str] = {}
-    _fid_token_cache: dict[str, str] = {}
-    _fid_pdir_cache: dict[str, str] = {}
+    _stoken_cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
+    _fid_token_cache: OrderedDict[str, str] = OrderedDict()
+    _fid_pdir_cache: OrderedDict[str, str] = OrderedDict()
 
     def __init__(
         self,
@@ -1158,10 +1231,31 @@ class QuarkShareReader(_ClientOwner):
                 return m.group(1)
         return candidate.strip()
 
-    async def _get_stoken(self, client: httpx.AsyncClient, pwd_id: str, passcode: str) -> str:
+    async def _get_stoken_with_origin(
+        self,
+        client: httpx.AsyncClient,
+        pwd_id: str,
+        passcode: str,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[str, bool]:
         key = (pwd_id, passcode)
-        if key in QuarkShareReader._stoken_cache:
-            return QuarkShareReader._stoken_cache[key]
+        if not force_refresh and key in QuarkShareReader._stoken_cache:
+            cached = QuarkShareReader._stoken_cache[key]
+            if isinstance(cached, str) and cached:
+                QuarkShareReader._stoken_cache.move_to_end(key)
+                return cached, True
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and isinstance(cached[0], str)
+                and cached[0]
+                and (time.monotonic() - float(cached[1])) < STOKEN_CACHE_TTL_SECONDS
+            ):
+                QuarkShareReader._stoken_cache.move_to_end(key)
+                return cached[0], True
+            QuarkShareReader._stoken_cache.pop(key, None)
+
         if self._read_budget is not None:
             self._read_budget.check()
         resp = await client.post(
@@ -1171,12 +1265,86 @@ class QuarkShareReader(_ClientOwner):
         )
         if self._read_budget is not None:
             self._read_budget.check()
-        resp.raise_for_status()
-        stoken = resp.json().get("data", {}).get("stoken")
+        body = _raise_for_quark_response(resp, default_msg="获取夸克分享令牌失败或访问码错误")
+        stoken = (body.get("data") or {}).get("stoken")
         if not stoken:
             raise AppError("获取夸克分享令牌失败或访问码错误", 400, "ValidationError")
-        QuarkShareReader._stoken_cache[key] = str(stoken)
-        return str(stoken)
+        stoken_str = str(stoken)
+        _set_bounded_cache(
+            QuarkShareReader._stoken_cache,
+            key,
+            (stoken_str, time.monotonic()),
+            STOKEN_CACHE_MAX_SIZE,
+        )
+        return stoken_str, False
+
+    async def _get_stoken(
+        self,
+        client: httpx.AsyncClient,
+        pwd_id: str,
+        passcode: str,
+        *,
+        force_refresh: bool = False,
+    ) -> str:
+        stoken, _ = await self._get_stoken_with_origin(
+            client,
+            pwd_id,
+            passcode,
+            force_refresh=force_refresh,
+        )
+        return stoken
+
+    async def _fetch_share_detail(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        pwd_id: str,
+        passcode: str,
+        stoken: str,
+        from_cache: bool,
+        pdir_fid: str,
+        page: int,
+        page_size: int,
+        fetch_share: bool = False,
+    ) -> tuple[dict[str, Any], str, bool]:
+        cur_token = stoken
+        cur_cached = from_cache
+        for attempt in range(2):
+            params: dict[str, Any] = {
+                "pr": "ucpro",
+                "fr": "pc",
+                "pwd_id": pwd_id,
+                "stoken": cur_token,
+                "pdir_fid": pdir_fid,
+                "_page": page,
+                "_size": page_size,
+            }
+            if fetch_share:
+                params["_fetch_share"] = 1
+            if self._read_budget is not None:
+                self._read_budget.check()
+            resp = await client.get(
+                "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail",
+                params=params,
+                headers={"User-Agent": DEFAULT_USER_AGENT},
+            )
+            if self._read_budget is not None:
+                self._read_budget.check()
+            try:
+                body = _raise_for_quark_response(resp, default_msg="读取夸克分享列表失败")
+                return body, cur_token, cur_cached
+            except AppError as err:
+                if cur_cached and attempt == 0 and err.status != 404:
+                    QuarkShareReader._stoken_cache.pop((pwd_id, passcode), None)
+                    cur_token, cur_cached = await self._get_stoken_with_origin(
+                        client,
+                        pwd_id,
+                        passcode,
+                        force_refresh=True,
+                    )
+                    continue
+                raise
+        raise AppError("读取夸克分享列表失败", 502, "ExternalServiceError")
 
     async def info(
         self,
@@ -1192,28 +1360,19 @@ class QuarkShareReader(_ClientOwner):
 
         async with self as owner:
             assert owner._client is not None
-            stoken = await self._get_stoken(owner._client, pwd_id, passcode)
-            params = {
-                "pr": "ucpro",
-                "fr": "pc",
-                "pwd_id": pwd_id,
-                "stoken": stoken,
-                "pdir_fid": "0",
-                "_page": 1,
-                "_size": 1,
-                "_fetch_share": 1,
-            }
-            if self._read_budget is not None:
-                self._read_budget.check()
-            resp = await owner._client.get(
-                "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail",
-                params=params,
-                headers={"User-Agent": DEFAULT_USER_AGENT},
+            stoken, from_cache = await self._get_stoken_with_origin(owner._client, pwd_id, passcode)
+            body, _, _ = await self._fetch_share_detail(
+                owner._client,
+                pwd_id=pwd_id,
+                passcode=passcode,
+                stoken=stoken,
+                from_cache=from_cache,
+                pdir_fid="0",
+                page=1,
+                page_size=1,
+                fetch_share=True,
             )
-            if self._read_budget is not None:
-                self._read_budget.check()
-            resp.raise_for_status()
-            data = resp.json().get("data") or {}
+            data = body.get("data") or {}
             share_obj = data.get("share") if isinstance(data.get("share"), dict) else {}
 
             raw_title = share_obj.get("title") or data.get("title") or "夸克分享"
@@ -1263,45 +1422,45 @@ class QuarkShareReader(_ClientOwner):
 
         raw_pdir = self._mapper.from_numeric_id(dir_id)
         nodes: list[ShareNode] = []
+        seen_fids: set[str] = set()
         page = 1
         page_size = 50
 
         async with self as owner:
             assert owner._client is not None
-            stoken = await self._get_stoken(owner._client, pwd_id, passcode)
-            while True:
-                params = {
-                    "pr": "ucpro",
-                    "fr": "pc",
-                    "pwd_id": pwd_id,
-                    "stoken": stoken,
-                    "pdir_fid": raw_pdir,
-                    "_page": page,
-                    "_size": page_size,
-                }
-                if self._read_budget is not None:
-                    self._read_budget.check()
-                resp = await owner._client.get(
-                    "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail",
-                    params=params,
-                    headers={"User-Agent": DEFAULT_USER_AGENT},
+            stoken, from_cache = await self._get_stoken_with_origin(owner._client, pwd_id, passcode)
+            for _ in range(QUARK_MAX_PAGES):
+                body, stoken, from_cache = await self._fetch_share_detail(
+                    owner._client,
+                    pwd_id=pwd_id,
+                    passcode=passcode,
+                    stoken=stoken,
+                    from_cache=from_cache,
+                    pdir_fid=raw_pdir,
+                    page=page,
+                    page_size=page_size,
                 )
-                if self._read_budget is not None:
-                    self._read_budget.check()
-                resp.raise_for_status()
-                data = resp.json().get("data") or {}
+                data = body.get("data") or {}
                 items = data.get("list") or []
-                total = data.get("total", len(items))
+                total = _extract_quark_total(body, data)
+                page_new = 0
 
                 for it in items:
                     raw_fid = str(it.get("fid", ""))
-                    if not raw_fid:
+                    if not raw_fid or raw_fid in seen_fids:
                         continue
+                    seen_fids.add(raw_fid)
+                    page_new += 1
                     num_fid = self._mapper.to_numeric_id(raw_fid)
-                    QuarkShareReader._fid_pdir_cache[raw_fid] = raw_pdir
+                    _set_bounded_cache(QuarkShareReader._fid_pdir_cache, raw_fid, raw_pdir, QUARK_FID_CACHE_MAX_SIZE)
                     share_fid_token = it.get("share_fid_token")
                     if share_fid_token:
-                        QuarkShareReader._fid_token_cache[raw_fid] = str(share_fid_token)
+                        _set_bounded_cache(
+                            QuarkShareReader._fid_token_cache,
+                            raw_fid,
+                            str(share_fid_token),
+                            QUARK_FID_CACHE_MAX_SIZE,
+                        )
 
                     name = _clean_text(it.get("file_name") or "未命名")
                     is_dir = bool(it.get("file_type") == 0 or it.get("dir") is True)
@@ -1319,9 +1478,13 @@ class QuarkShareReader(_ClientOwner):
                     )
                     nodes.append(node)
 
-                if len(nodes) >= total or not items or len(items) < page_size:
+                if items and page_new == 0:
+                    raise AppError("夸克分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+                if not items or len(items) < page_size or (total is not None and len(nodes) >= total):
                     break
                 page += 1
+            else:
+                raise AppError("夸克分享分页超过上限，已中止读取", 502, "ExternalServiceError")
 
         return nodes
 
@@ -1448,6 +1611,11 @@ class QuarkTransferAdapter(_ClientOwner):
                 "fid_token_list": [fid_token] if fid_token else [],
             }
             await self._execute_save_and_poll(owner._client, post_data)
+
+    async def transfer_directory(self, *, share_code, receive_code, file_id, directory_id) -> None:
+        # The platform saves a directory by its original item ID, including its subtree.
+        await self.transfer_file(share_code=share_code, receive_code=receive_code,
+                                 file_id=file_id, directory_id=directory_id)
 
     async def transfer_share(
         self,
@@ -1994,15 +2162,44 @@ class QuarkCloudShareAdapter(_ClientOwner):
 # Plugin entrypoint
 # ---------------------------------------------------------------------------
 
+class QuarkCompanionAdapter(QuarkFileResourceAdapter):
+    async def _download(self, resource, maximum):
+        if type(maximum) is not int or not 0<maximum<=64*1024*1024:
+            raise AppError('伴随文件大小限制无效',400)
+        headers=dict(resource.headers)
+        headers.update({'Cookie':self._cookie,'Referer':'https://pan.quark.cn/'})
+        content=bytearray()
+        owner=_ClientOwner(self._client,transport=self._transport)
+        async with owner:
+            async with owner._client.stream('GET',resource.url,headers=headers,follow_redirects=False) as response:
+                if response.status_code!=200:raise AppError('伴随文件下载失败',502)
+                async for chunk in response.aiter_bytes():
+                    content.extend(chunk)
+                    if len(content)>maximum:raise AppError('伴随文件超过大小限制',502)
+        if not content:raise AppError('伴随文件为空',502)
+        return bytes(content)
+
+    async def read_owned(self, *, parent_id,file_id,maximum):
+        resource=await self.resolve(parent_id=parent_id,file_id=file_id)
+        return await self._download(resource,maximum)
+
+    async def read_share(self, *, share_code,receive_code,parent_id,file_id,maximum):
+        resource,_=await _resolve_quark_share_resource(self._client,parent_id=parent_id,file_id=file_id,
+            share_code=share_code,receive_code=receive_code,cookie=self._cookie,user_agent=QUARK_PC_USER_AGENT,transport=self._transport)
+        return await self._download(resource,maximum)
+
+
 class QuarkPlugin:
     id = 'quark'
     name = '夸克网盘'
     kind = 'drive_adapter'
-    version = '1.0.0'
+    version = '1.1.1'
     type_contract_version = 1
+    sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
     resource_types = ('quark',)
     capabilities = (
+        'resource_actions',
         'drive_read',
         'drive_index',
         'drive_login',
@@ -2022,8 +2219,13 @@ class QuarkPlugin:
     def recognize_share_link(url: str, access_codes: tuple[str, ...] = ()) -> RecognitionMatch | None:
         return QuarkRecognitionProvider.recognize_share_link(url, access_codes)
 
+    def resource_actions(self, resource):
+        if resource.get('platform')=='quark' and resource.get('resource_kind')=='share' and resource.get('plugin_id')==self.id:
+            return [{'action':a,'drive_type':'quark'} for a in ('transfer','organize')]
+        return []
+
     def drive_adapters(self):
-        return [{'key': 'quark', 'name': self.name, 'plugin_id': self.id}]
+        return [{'key': 'quark', 'name': self.name, 'plugin_id': self.id, 'root_id':'0'}]
 
     def drive_login_adapters(self):
         return [{'key': 'quark', 'name': self.name, 'plugin_id': self.id, 'apps': list(self.login_apps)}]
@@ -2058,6 +2260,14 @@ class QuarkPlugin:
         return QuarkFileResourceAdapter(cookie)
 
     @staticmethod
+    def companion_adapter(cookie):
+        return QuarkCompanionAdapter(cookie)
+
+    @staticmethod
+    def transfer_capabilities():
+        return ('file', 'directory', 'share')
+
+    @staticmethod
     def transfer_adapter(cookie):
         return QuarkTransferAdapter(cookie)
 
@@ -2069,6 +2279,6 @@ class QuarkPlugin:
     def parse_and_normalize_cookie(cookie):
         return parse_and_normalize_quark_cookie(cookie)
 
-    async def verify_cookie(self, cookie):
+    async def verify_cookie(self, cookie, *, transport=None):
         norm_cookie, uid = parse_and_normalize_quark_cookie(cookie)
-        return await verify_quark_cookie_account(norm_cookie, uid)
+        return await verify_quark_cookie_account(norm_cookie, uid, transport=transport)

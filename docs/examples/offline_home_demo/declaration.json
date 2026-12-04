@@ -1,0 +1,23 @@
+{
+  "artifact_type": "reviewed-source-declaration",
+  "HMS_import_supported": false,
+  "note": "Static class-attribute mirror for human review and verification; not an HMS JSON import schema.",
+  "backend_baseline": "hyperms-backend 0.1.0",
+  "class_attributes": {
+    "id": "offline-home-demo",
+    "name": "纯虚拟影视首页演示",
+    "kind": "poster_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "content_types": [
+      "video"
+    ],
+    "resource_types": [],
+    "capabilities": [
+      "recommendation",
+      "image_request",
+      "metadata_search"
+    ],
+    "config_fields": []
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "format_version": 2,
+  "entrypoint": "plugin.py:TelegramUserPlugin",
+  "plugin": {
+    "id": "telegram-user",
+    "name": "Telegram 个人号",
+    "kind": "resource_source",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "sdk_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [
+      "115",
+      "quark",
+      "alipan",
+      "baidu",
+      "tianyi",
+      "uc",
+      "123",
+      "xunlei",
+      "mobile",
+      "pikpak",
+      "guangya",
+      "magnet",
+      "ed2k"
+    ],
+    "capabilities": [
+      "resource_search"
+    ],
+    "config_fields": [
+      {
+        "key": "api_id",
+        "label": "Telegram API ID（my.telegram.org）",
+        "type": "text",
+        "default": "",
+        "sensitive": false
+      },
+      {
+        "key": "api_hash",
+        "label": "Telegram API Hash",
+        "type": "password",
+        "default": "",
+        "sensitive": true
+      },
+      {
+        "key": "proxy_url",
+        "label": "Telegram 代理 URL（可选，http / socks4 / socks5）",
+        "type": "password",
+        "default": "",
+        "sensitive": true
+      }
+    ],
+    "encrypted_config_fields": [
+      "api_hash",
+      "proxy_url"
+    ]
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [
+      {
+        "key": "telegram-user",
+        "label": "Telegram 个人号",
+        "plugin_id": "telegram-user",
+        "configured": false,
+        "pagination": "none",
+        "supports_cloud_types": true,
+        "default_limit": 50,
+        "max_limit": 300,
+        "allow_unrecognized_results": true
+      }
+    ],
+    "metadata_sources": [],
+    "default_source": ""
+  },
+  "auth": {
+    "auth_contract_version": 2,
+    "requirement": "required",
+    "credential_scope": "user",
+    "methods": [
+      {
+        "id": "qr",
+        "kind": "qr_code",
+        "label": "Telegram 个人号扫码"
+      }
+    ],
+    "supports_refresh": false,
+    "supports_remote_logout": true
+  }
+}

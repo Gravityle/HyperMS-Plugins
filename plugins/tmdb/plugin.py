@@ -10,9 +10,9 @@ import re
 import httpx
 from pydantic import ValidationError
 
-from hms.auth import AppError
-from hms.metadata import MetadataItem
-from hms.plugins.contracts import select_filter as _select
+from hms.sdk.v1.discovery import select_filter as _select
+from hms.sdk.v1.errors import AppError
+from hms.sdk.v1.metadata import MetadataItem
 
 LISTINGS = {
     "tmdb-editor-picks": ("TMDB 编辑精选", "all", "trending/all/week", "/tv/on-the-air"),
@@ -69,6 +69,39 @@ METADATA_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _BASE_URL = "https://api.themoviedb.org/3/"
 _ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 _IMAGE = re.compile(r"/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)\Z")
+DEFAULT_TMDB_LANGUAGE = "zh-CN"
+TMDB_LANGUAGE_OPTIONS = (
+    {"value": "zh-CN", "label": "简体中文 (zh-CN)"},
+    {"value": "zh-TW", "label": "繁體中文 (zh-TW)"},
+    {"value": "en-US", "label": "English (en-US)"},
+    {"value": "ja-JP", "label": "日本語 (ja-JP)"},
+    {"value": "ko-KR", "label": "한국어 (ko-KR)"},
+)
+_TMDB_LANGUAGE_ALIASES = {
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh_cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "zh_hans": "zh-CN",
+    "zh-tw": "zh-TW",
+    "zh_tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "zh_hant": "zh-TW",
+    "zh-hk": "zh-HK",
+    "zh_hk": "zh-HK",
+    "en": "en-US",
+    "en-us": "en-US",
+    "en_us": "en-US",
+    "ja": "ja-JP",
+    "ja-jp": "ja-JP",
+    "ja_jp": "ja-JP",
+    "ko": "ko-KR",
+    "ko-kr": "ko-KR",
+    "ko_kr": "ko-KR",
+}
+_BCP47_LANGUAGE_RE = re.compile(
+    r"^[A-Za-z]{2}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))\Z"
+)
 _CREW_ROLES = {
     "Director": "director",
     "Writer": "writer",
@@ -81,6 +114,36 @@ _CREW_ROLES = {
     "Editor": "editor",
     "Creator": "creator",
 }
+
+
+def normalize_tmdb_language(value, *, strict: bool = False) -> str:
+    if value is None:
+        if strict:
+            raise AppError("TMDB 语言配置无效", 400, "ConfigurationError")
+        return DEFAULT_TMDB_LANGUAGE
+    if not isinstance(value, str):
+        raise AppError("TMDB 语言配置无效", 400, "ConfigurationError")
+    raw = value.strip()
+    if not raw:
+        return DEFAULT_TMDB_LANGUAGE
+    if len(raw) > 32 or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise AppError("TMDB 语言配置无效", 400, "ConfigurationError")
+    alias_key = raw.replace("_", "-").lower()
+    if alias_key in _TMDB_LANGUAGE_ALIASES:
+        return _TMDB_LANGUAGE_ALIASES[alias_key]
+    candidate = raw.replace("_", "-")
+    if not _BCP47_LANGUAGE_RE.fullmatch(candidate):
+        raise AppError("TMDB 语言配置无效", 400, "ConfigurationError")
+    parts = candidate.split("-")
+    normalized = [parts[0].lower()]
+    for part in parts[1:]:
+        normalized.append(part.title() if len(part) == 4 else part.upper())
+    return "-".join(normalized)
+
+
+def _accept_language_header(language: str) -> str:
+    primary = language.split("-", 1)[0].lower() or "zh"
+    return f"{language},{primary};q=0.9"
 
 
 def _number(value, integer=False):
@@ -148,16 +211,62 @@ class TMDBPlugin:
     id = "tmdb"
     name = "TMDB"
     kind = "poster_source"
-    version = "1.0.0"
+    version = "1.0.3"
     type_contract_version = 1
+    sdk_version = 1
     content_types = ("video",)
     resource_types = ()
     capabilities = ("recommendation", "image_request", "metadata_search")
     default_source = "tmdb-editor-picks"
-    config_fields = ({"key": "api_key", "label": "TMDB API Key（可选）", "type": "password", "sensitive": True},)
+    encrypted_config_fields = ("api_key",)
+    config_fields = (
+        {"key": "api_key", "label": "TMDB API Key（可选）", "type": "password", "sensitive": True},
+        {
+            "key": "language",
+            "label": "元数据语言",
+            "type": "text",
+            "default": "zh-CN",
+            "sensitive": False,
+            "options": [
+                {"value": "zh-CN", "label": "简体中文 (zh-CN)"},
+                {"value": "zh-TW", "label": "繁體中文 (zh-TW)"},
+                {"value": "en-US", "label": "English (en-US)"},
+                {"value": "ja-JP", "label": "日本語 (ja-JP)"},
+                {"value": "ko-KR", "label": "한국어 (ko-KR)"},
+            ],
+        },
+    )
+
+    @staticmethod
+    def validate_config(config):
+        if not isinstance(config, dict) or set(config) - {"api_key", "language", "_hms_revision"}:
+            raise AppError("TMDB 配置无效", 400, "ConfigurationError")
+        if "_hms_revision" in config and (type(config["_hms_revision"]) is not int or config["_hms_revision"] < 0):
+            raise AppError("TMDB 配置版本无效", 400, "ConfigurationError")
+        api_key = config.get("api_key", "")
+        if isinstance(api_key, dict):
+            if (
+                set(api_key) != {"_hms_secret", "ciphertext"}
+                or api_key.get("_hms_secret") != "fernet-v1"
+                or not isinstance(api_key.get("ciphertext"), str)
+                or not 1 <= len(api_key["ciphertext"]) <= 4096
+                or any(not 33 <= ord(char) <= 126 for char in api_key["ciphertext"])
+            ):
+                raise AppError("TMDB 加密凭据无效", 400, "ConfigurationError")
+        elif (
+            not isinstance(api_key, str)
+            or len(api_key) > 512
+            or any(ord(char) < 32 or ord(char) == 127 for char in api_key)
+        ):
+            raise AppError("TMDB API Key 无效", 400, "ConfigurationError")
+        if "language" in config:
+            normalize_tmdb_language(config.get("language"), strict=True)
 
     def __init__(self, config: dict | None = None, *, client: httpx.Client | None = None):
-        self._api_key = (config or {}).get("api_key", "")
+        raw = config if config is not None else {}
+        self.validate_config(raw)
+        self._api_key = raw.get("api_key", "")
+        self._language = normalize_tmdb_language(raw.get("language", ""))
         self._client = client
 
     def sources(self) -> list[dict]:
@@ -199,7 +308,14 @@ class TMDBPlugin:
     def provider_for(self, source_key: str):
         if source_key not in LISTINGS:
             raise AppError("推荐源不存在", 404, "NotFoundError")
-        return TMDBDiscoveryProvider(source_key, api_key=self._api_key, client=self._client)
+        if isinstance(self._api_key, dict):
+            raise AppError("保存的 TMDB 凭据未解密，请重新配置", 503, "ConfigurationError")
+        return TMDBDiscoveryProvider(
+            source_key,
+            api_key=self._api_key,
+            language=self._language,
+            client=self._client,
+        )
 
     def metadata_sources(self) -> list[dict]:
         return [
@@ -220,7 +336,9 @@ class TMDBPlugin:
     def metadata_provider_for(self, source_key: str):
         if source_key != "tmdb":
             raise AppError("元数据源不存在", 404, "NotFoundError")
-        return TMDBMetadataProvider(api_key=self._api_key)
+        if isinstance(self._api_key, dict):
+            raise AppError("保存的 TMDB 凭据未解密，请重新配置", 503, "ConfigurationError")
+        return TMDBMetadataProvider(api_key=self._api_key, language=self._language)
 
     def resource_request(self, url: str) -> dict:
         if not isinstance(url, str) or not re.fullmatch(
@@ -247,14 +365,27 @@ class TMDBDiscoveryProvider:
         re.S,
     )
     _poster_pattern = re.compile(r'<img[^>]+class="poster w-full"[^>]+src="(?P<poster_url>[^"]+)"', re.S)
+    _poster_upgrade_pattern = re.compile(
+        r"^https://(?:image\.tmdb\.org|media\.themoviedb\.org)/t/p/(?:w\d+(?:_and_h\d+[^/]*)?|h\d+)(/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))\Z"
+    )
     _rating_pattern = re.compile(r'data-percent="(?P<percent>\d+)"')
     _date_pattern = re.compile(r'<h2>.*?</h2>\s*<p>(?P<date>\d{4}(?:-\d{2}-\d{2})?)</p>', re.S)
     _next_page_pattern = re.compile(r'<div id="pagination_page_\d+"[^>]*data-next-page="(?P<next_page>\d+)"')
 
-    def __init__(self, source_key: str, *, api_key: str = "", client: httpx.Client | None = None):
+    def __init__(
+        self,
+        source_key: str,
+        *,
+        api_key: str = "",
+        language: str = DEFAULT_TMDB_LANGUAGE,
+        client: httpx.Client | None = None,
+    ):
         if source_key not in LISTINGS:
             raise AppError("推荐源不存在", 404, "NotFoundError")
-        self.source_key, self._api_key, self._client = source_key, api_key, client
+        self.source_key = source_key
+        self._api_key = api_key
+        self._language = normalize_tmdb_language(language, strict=True)
+        self._client = client
 
     def recommendations(self, *, source_key: str, page: int, filters: dict) -> dict:
         if source_key and source_key != self.source_key:
@@ -268,7 +399,7 @@ class TMDBDiscoveryProvider:
             endpoint, params, media = self._api_request(page, filters, filtered)
             data = self._request(
                 "https://api.themoviedb.org/3/" + endpoint,
-                {"api_key": self._api_key, "language": "zh-CN", **params},
+                {"api_key": self._api_key, "language": self._language, **params},
                 api=True,
             )
             try:
@@ -284,7 +415,7 @@ class TMDBDiscoveryProvider:
         else:
             html = self._request(
                 "https://www.themoviedb.org" + LISTINGS[self.source_key][3],
-                {"language": "zh-CN", "page": page},
+                {"language": self._language, "page": page},
                 api=False,
             ).decode("utf-8", errors="replace")
             items = self._html_cards(html)
@@ -309,7 +440,7 @@ class TMDBDiscoveryProvider:
                 follow_redirects=False,
                 headers={
                     "User-Agent": "Mozilla/5.0 HyperMS/1.0",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
+                    "Accept-Language": _accept_language_header(self._language),
                     "Accept": "application/json" if api else "text/html",
                 },
             ) as response:
@@ -425,8 +556,8 @@ class TMDBDiscoveryProvider:
             str(external_id),
             title,
             media,
-            poster_url=self._image(raw.get("poster_path"), "w500"),
-            backdrop_url=self._image(raw.get("backdrop_path"), "w780"),
+            poster_url=self._image(raw.get("poster_path"), "w780"),
+            backdrop_url=self._image(raw.get("backdrop_path"), "w1280"),
             original_title=_text(raw.get("original_title")) or _text(raw.get("original_name")),
             year=_year(raw.get("release_date") or raw.get("first_air_date")),
             rating=_number(raw.get("vote_average")),
@@ -446,6 +577,8 @@ class TMDBDiscoveryProvider:
                 continue
             poster, rating, date = self._poster_pattern.search(body), self._rating_pattern.search(body), self._date_pattern.search(body)
             poster_url = unescape(poster.group("poster_url")) if poster else ""
+            if poster_url and (upgraded := self._poster_upgrade_pattern.match(poster_url)):
+                poster_url = f"https://image.tmdb.org/t/p/w780{upgraded.group(1)}"
             try:
                 TMDBPlugin().resource_request(poster_url)
             except AppError:
@@ -466,8 +599,15 @@ class TMDBDiscoveryProvider:
 class TMDBMetadataProvider:
     source_key = "tmdb"
 
-    def __init__(self, *, api_key: str = "", client: httpx.AsyncClient | None = None):
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        language: str = DEFAULT_TMDB_LANGUAGE,
+        client: httpx.AsyncClient | None = None,
+    ):
         self._api_key = api_key.strip() if isinstance(api_key, str) else ""
+        self._language = normalize_tmdb_language(language, strict=True)
         self._client = client
 
     def _validate(self, media_type):
@@ -516,20 +656,338 @@ class TMDBMetadataProvider:
             raise _upstream_error()
         return item
 
+    @staticmethod
+    def _parse_season_air_payload(raw: dict, season: int) -> dict:
+        episodes = raw.get("episodes")
+        if not isinstance(episodes, list) or len(episodes) > 10000:
+            raise _upstream_error()
+        today = date.today().isoformat()
+        aired = set()
+        upcoming = []
+        seen = set()
+        for item in episodes:
+            number = item.get("episode_number") if isinstance(item, dict) else None
+            if type(number) is not int or not 1 <= number <= 10000 or number in seen:
+                raise _upstream_error()
+            seen.add(number)
+            air = item.get("air_date")
+            if air:
+                try:
+                    date.fromisoformat(air)
+                except (ValueError, TypeError):
+                    raise _upstream_error() from None
+                if air <= today:
+                    aired.add(number)
+                else:
+                    upcoming.append(air)
+        season_year, season_air_date = _release(raw.get("air_date"))
+        if raw.get("air_date") not in (None, "") and season_air_date is None:
+            raise _upstream_error()
+        # Track the highest aired number for standard seasons so a gap in supplied
+        # dates is still a missing episode; for specials (season 0) count aired episodes.
+        aired_count = len(aired) if season == 0 else max(aired, default=0)
+        total_count = len(seen) if season == 0 else max(seen, default=0)
+        raw_status = _meta_text(raw.get("status"), 64)
+        if raw_status:
+            status = raw_status
+        elif total_count > 0 and aired_count >= total_count and not upcoming:
+            status = "ended"
+        elif aired_count > 0:
+            status = "airing"
+        else:
+            status = "upcoming"
+        return {
+            "season_number": season,
+            "season_air_date": season_air_date,
+            "season_year": season_year,
+            "status": status,
+            "aired_episodes": aired_count,
+            "total_episodes": total_count,
+            "next_air_date": min(upcoming) if upcoming else None,
+        }
+
+    async def get_season_air_info(self, *, external_id, season):
+        self._validate("tv")
+        if (
+            not isinstance(external_id, str)
+            or not _ID.fullmatch(external_id)
+            or type(season) is not int
+            or not 0 <= season <= 999
+        ):
+            raise AppError("剧集季参数无效", 400)
+        raw = await self._request(f"tv/{external_id}/season/{season}", {}, allow_not_found=True)
+        if raw is None:
+            return {
+                "season_number": season,
+                "season_air_date": None,
+                "season_year": None,
+                "status": None,
+                "aired_episodes": None,
+                "total_episodes": None,
+                "next_air_date": None,
+            }
+        return self._parse_season_air_payload(raw, season)
+
+    async def get_series_air_info(self, *, external_id: str) -> dict:
+        self._validate("tv")
+        if not isinstance(external_id, str) or not _ID.fullmatch(external_id):
+            raise AppError("TMDB 元数据 ID 无效", 400)
+        raw = await self._request(f"tv/{external_id}", {}, allow_not_found=True)
+        if raw is None:
+            return {
+                "aired_episodes": None,
+                "total_episodes": None,
+                "next_air_date": None,
+                "status": None,
+                "specials_total": 0,
+                "specials_aired": 0,
+                "seasons": [],
+            }
+        seasons_raw = raw.get("seasons")
+        if seasons_raw is None:
+            seasons_raw = []
+        if not isinstance(seasons_raw, list) or len(seasons_raw) > 1000:
+            raise _upstream_error()
+        today = date.today().isoformat()
+        series_status = _meta_text(raw.get("status"), 64) or ""
+        next_ep_raw = raw.get("next_episode_to_air")
+        last_ep_raw = raw.get("last_episode_to_air")
+        series_upcoming = []
+        next_ep_season = None
+        next_ep_number = None
+        if isinstance(next_ep_raw, dict):
+            next_air = next_ep_raw.get("air_date")
+            if next_air:
+                try:
+                    date.fromisoformat(next_air)
+                except (ValueError, TypeError):
+                    raise _upstream_error() from None
+                if next_air > today:
+                    series_upcoming.append(next_air)
+            if type(next_ep_raw.get("season_number")) is int:
+                next_ep_season = next_ep_raw["season_number"]
+            if type(next_ep_raw.get("episode_number")) is int:
+                next_ep_number = next_ep_raw["episode_number"]
+        last_ep_season = None
+        last_ep_number = None
+        if isinstance(last_ep_raw, dict):
+            last_air = last_ep_raw.get("air_date")
+            if last_air:
+                try:
+                    date.fromisoformat(last_air)
+                except (ValueError, TypeError):
+                    raise _upstream_error() from None
+            if type(last_ep_raw.get("season_number")) is int:
+                last_ep_season = last_ep_raw["season_number"]
+            if type(last_ep_raw.get("episode_number")) is int:
+                last_ep_number = last_ep_raw["episode_number"]
+
+        seen_seasons = set()
+        parsed_seasons = []
+        for s_item in seasons_raw:
+            if not isinstance(s_item, dict):
+                raise _upstream_error()
+            s_num = s_item.get("season_number")
+            if type(s_num) is not int or not 0 <= s_num <= 999 or s_num in seen_seasons:
+                raise _upstream_error()
+            seen_seasons.add(s_num)
+            ep_count = s_item.get("episode_count")
+            if ep_count is not None and (type(ep_count) is not int or not 0 <= ep_count <= 10000):
+                raise _upstream_error()
+            s_year, s_air_date = _release(s_item.get("air_date"))
+            if s_item.get("air_date") not in (None, "") and s_air_date is None:
+                raise _upstream_error()
+            parsed_seasons.append((s_num, ep_count, s_year, s_air_date, s_item))
+
+        parsed_seasons.sort(key=lambda x: x[0])
+        season_items = []
+        regular_aired = 0
+        regular_total = 0
+        specials_total = 0
+        specials_aired = 0
+
+        for s_num, ep_count, s_year, s_air_date, s_item in parsed_seasons:
+            if isinstance(s_item.get("episodes"), list):
+                s_info = self._parse_season_air_payload(s_item, s_num)
+                if s_info["season_air_date"] is None and s_air_date is not None:
+                    s_info["season_air_date"] = s_air_date
+                    s_info["season_year"] = s_year
+                if ep_count is not None and ep_count > s_info["total_episodes"]:
+                    s_info["total_episodes"] = ep_count
+            else:
+                season_payload = await self._request(
+                    f"tv/{external_id}/season/{s_num}", {}, allow_not_found=True
+                )
+                if season_payload is not None and isinstance(season_payload.get("episodes"), list):
+                    s_info = self._parse_season_air_payload(season_payload, s_num)
+                    if s_info["season_air_date"] is None and s_air_date is not None:
+                        s_info["season_air_date"] = s_air_date
+                        s_info["season_year"] = s_year
+                    if ep_count is not None and ep_count > s_info["total_episodes"]:
+                        s_info["total_episodes"] = ep_count
+                else:
+                    total_eps = ep_count if ep_count is not None else 0
+                    explicit_aired = s_item.get("aired_episodes")
+                    s_next = None
+                    if type(explicit_aired) is int and 0 <= explicit_aired <= total_eps:
+                        aired_eps = explicit_aired
+                    elif s_air_date is not None and s_air_date > today:
+                        aired_eps = 0
+                        s_next = s_air_date
+                    elif last_ep_season == s_num and last_ep_number is not None:
+                        aired_eps = min(total_eps, max(0, last_ep_number))
+                    elif next_ep_season == s_num and next_ep_number is not None:
+                        aired_eps = min(total_eps, max(0, next_ep_number - 1))
+                    elif s_air_date is not None and s_air_date <= today:
+                        if next_ep_season is not None and s_num > next_ep_season:
+                            aired_eps = 0
+                        else:
+                            aired_eps = total_eps
+                    elif last_ep_season is not None and 0 < s_num < last_ep_season:
+                        aired_eps = total_eps
+                    else:
+                        aired_eps = 0
+                    if next_ep_season == s_num and series_upcoming:
+                        s_next = min(series_upcoming)
+                    if total_eps > 0 and aired_eps >= total_eps and not s_next:
+                        st = "ended"
+                    elif aired_eps > 0:
+                        st = "airing"
+                    else:
+                        st = "upcoming"
+                    s_info = {
+                        "season_number": s_num,
+                        "season_air_date": s_air_date,
+                        "season_year": s_year,
+                        "status": _meta_text(s_item.get("status"), 64) or st,
+                        "aired_episodes": aired_eps,
+                        "total_episodes": total_eps,
+                        "next_air_date": s_next,
+                    }
+            season_items.append(s_info)
+            if s_num == 0:
+                specials_total += s_info["total_episodes"] or 0
+                specials_aired += s_info["aired_episodes"] or 0
+            else:
+                regular_total += s_info["total_episodes"] or 0
+                regular_aired += s_info["aired_episodes"] or 0
+                if s_info["next_air_date"]:
+                    series_upcoming.append(s_info["next_air_date"])
+
+        if not any(s["season_number"] >= 1 for s in season_items):
+            declared_total = _meta_number(raw.get("number_of_episodes"), 100000)
+            if declared_total is not None:
+                regular_total = declared_total
+
+        return {
+            "aired_episodes": regular_aired,
+            "total_episodes": regular_total,
+            "next_air_date": min(series_upcoming) if series_upcoming else None,
+            "status": series_status,
+            "specials_total": specials_total,
+            "specials_aired": specials_aired,
+            "seasons": season_items,
+        }
+
+    @staticmethod
+    def _map_episode_payload(raw: dict, *, season: int, episode_number: int) -> dict:
+        air = raw.get("air_date")
+        if air not in (None, ""):
+            if not isinstance(air, str):
+                raise _upstream_error()
+            try:
+                date.fromisoformat(air)
+            except (ValueError, TypeError):
+                raise _upstream_error() from None
+        else:
+            air = ""
+        rating = raw.get("vote_average")
+        rating_val = (
+            float(rating)
+            if type(rating) in (int, float) and math.isfinite(rating) and 0 <= rating <= 10
+            else None
+        )
+        runtime_raw = raw.get("runtime")
+        runtime_val = runtime_raw if type(runtime_raw) is int and 1 <= runtime_raw <= 100000 else None
+        return {
+            "episode_number": episode_number,
+            "season_number": season,
+            "title": _text(raw.get("name")),
+            "overview": _text(raw.get("overview")),
+            "air_date": air,
+            "rating": rating_val,
+            "still_url": _image(raw.get("still_path"), "original"),
+            "runtime": runtime_val,
+        }
+
+    async def get_season_episodes(self, *, external_id: str, season: int) -> list[dict]:
+        self._validate("tv")
+        if (
+            not isinstance(external_id, str)
+            or not _ID.fullmatch(external_id)
+            or type(season) is not int
+            or not 0 <= season <= 999
+        ):
+            raise AppError("剧集季参数无效", 400)
+        raw = await self._request(f"tv/{external_id}/season/{season}", {}, allow_not_found=True)
+        if raw is None:
+            return []
+        episodes = raw.get("episodes")
+        if not isinstance(episodes, list) or len(episodes) > 10000:
+            raise _upstream_error()
+        seen = set()
+        items = []
+        for item in episodes:
+            number = item.get("episode_number") if isinstance(item, dict) else None
+            if type(number) is not int or not 1 <= number <= 10000 or number in seen:
+                raise _upstream_error()
+            seen.add(number)
+            items.append(self._map_episode_payload(item, season=season, episode_number=number))
+        items.sort(key=lambda ep: ep["episode_number"])
+        return items
+
+    async def get_episode(self, *, external_id, season, episode):
+        self._validate("tv")
+        if (
+            not isinstance(external_id, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", external_id)
+            or type(season) is not int
+            or type(episode) is not int
+            or not 0 <= season <= 999
+            or not 1 <= episode <= 9999
+        ):
+            raise AppError("剧集元数据参数无效", 400)
+        raw = await self._request(f"tv/{external_id}/season/{season}/episode/{episode}", {}, allow_not_found=True)
+        if not raw:
+            return {}
+        runtime_raw = raw.get("runtime")
+        runtime_val = runtime_raw if type(runtime_raw) is int and 1 <= runtime_raw <= 100000 else None
+        return {
+            "title": raw.get("name") or "",
+            "air_date": raw.get("air_date") or "",
+            "overview": raw.get("overview") or "",
+            "rating": raw.get("vote_average"),
+            "still_url": _image(raw.get("still_path"), "original"),
+            "runtime": runtime_val,
+        }
+
     async def _request(self, endpoint, params, *, allow_not_found=False):
         # Callers cannot supply URLs; even a future internal caller must use one
         # of these exact read-only paths.
-        if not re.fullmatch(r"search/multi|(?:movie|tv)/[1-9][0-9]{0,19}", endpoint):
+        if not re.fullmatch(r"search/multi|(?:movie|tv)/[1-9][0-9]{0,19}|tv/[1-9][0-9]{0,19}/season/[0-9]{1,3}(?:/episode/[1-9][0-9]{0,3})?", endpoint):
             raise AppError("TMDB 请求路径无效", 400)
 
         async def fetch(client):
             async with client.stream(
                 "GET",
                 _BASE_URL + endpoint,
-                params={"api_key": self._api_key, "language": "zh-CN", **params},
+                params={"api_key": self._api_key, "language": self._language, **params},
                 timeout=15.0,
                 follow_redirects=False,
-                headers={"Accept": "application/json"},
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Language": _accept_language_header(self._language),
+                },
             ) as response:
                 if allow_not_found and response.status_code == 404:
                     return None
@@ -616,16 +1074,21 @@ class TMDBMetadataProvider:
             "languages": languages if languages or isinstance(spoken, list) else None,
             "overview": _meta_text(raw.get("overview"), 20000, multiline=True),
             "genres": genres if isinstance(entries, list) else None,
-            "cover_url": _image(raw.get("poster_path"), "w500"),
-            "backdrop_url": _image(raw.get("backdrop_path"), "w500"),
+            "cover_url": _image(raw.get("poster_path"), "w780"),
+            "backdrop_url": _image(raw.get("backdrop_path"), "original"),
             "external_ids": external_ids,
         }
+        rating=raw.get('vote_average')
+        if type(rating) in (int,float) and 0<=rating<=10:values['rating']=float(rating)
+        collection=raw.get('belongs_to_collection')
+        if isinstance(collection,dict) and isinstance(collection.get('name'),str):values['collections']=[collection['name'][:512]]
         sources = {key: identity for key, value in values.items() if value is not None and key != "schema_version"}
         if details:
             extension = {"type": media_type, "version": 1}
             if media_type == "movie":
                 extension["runtime_minutes"] = _meta_number(raw.get("runtime"), 100000)
             else:
+                extension["status"] = _meta_text(raw.get("status"))
                 extension["season_count"] = _meta_number(raw.get("number_of_seasons"))
                 extension["episode_count"] = _meta_number(raw.get("number_of_episodes"))
             extension["credits"], extension["credits_truncated"] = self._credits(raw.get("credits"))
@@ -666,6 +1129,7 @@ class TMDBMetadataProvider:
                         "name": name,
                         "role": role,
                         "character": _meta_text(entry.get("character")) if kind == "cast" else None,
+                        "profile_url": _image(entry.get("profile_path"), "w185"),
                     }
                 )
         return credits, False

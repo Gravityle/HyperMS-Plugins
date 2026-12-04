@@ -1,0 +1,42 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:MessagingPlugin",
+  "plugin": {
+    "id": "telegram-messaging",
+    "name": "Telegram 消息接入",
+    "kind": "messaging_adapter",
+    "version": "1.0.0",
+    "type_contract_version": 1,
+    "sdk_version": 1,
+    "content_types": [
+      "video",
+      "anime",
+      "music",
+      "novel",
+      "book"
+    ],
+    "resource_types": [],
+    "capabilities": [
+      "message_transport"
+    ],
+    "config_fields": []
+  },
+  "descriptors": {
+    "sources": [],
+    "resource_sources": [],
+    "metadata_sources": [],
+    "default_source": "",
+    "message_transports": [
+      {
+        "key": "telegram",
+        "name": "Telegram 消息接入",
+        "capabilities": [
+          "bot",
+          "notification"
+        ],
+        "webhook_key": "telegram",
+        "dependencies": []
+      }
+    ]
+  }
+}

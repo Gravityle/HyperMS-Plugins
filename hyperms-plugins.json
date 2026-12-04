@@ -2,7 +2,7 @@
   "schema_version": 1,
   "repository": {
     "name": "HyperMS 官方插件集",
-    "description": "HyperMS 官方可独立安装与零残留卸载的官方插件源码仓库（涵盖海报推荐源、数据搜索源、媒体服务器与网盘适配器）",
+    "description": "HyperMS 官方独立插件源码仓库，涵盖推荐、资源搜索、元数据、网盘、下载器、媒体服务器与消息接入。",
     "author": "HyperMS 官方"
   },
   "plugins": [
@@ -13,20 +13,31 @@
       "version": "1.0.0",
       "path": "plugins/douban",
       "description": "豆瓣热门电影、剧集、综艺与片单推荐来源",
-      "content_types": ["video"],
+      "content_types": [
+        "video"
+      ],
       "resource_types": [],
-      "capabilities": ["recommendation", "image_request"]
+      "capabilities": [
+        "recommendation",
+        "image_request"
+      ]
     },
     {
       "id": "tmdb",
       "name": "TMDB",
       "kind": "poster_source",
-      "version": "1.0.0",
+      "version": "1.0.3",
       "path": "plugins/tmdb",
       "description": "TMDB 推荐列表与影视元数据只读适配器",
-      "content_types": ["video"],
+      "content_types": [
+        "video"
+      ],
       "resource_types": [],
-      "capabilities": ["recommendation", "image_request", "metadata_search"]
+      "capabilities": [
+        "recommendation",
+        "image_request",
+        "metadata_search"
+      ]
     },
     {
       "id": "pansou",
@@ -35,7 +46,13 @@
       "version": "1.0.0",
       "path": "plugins/pansou",
       "description": "PanSou 网盘及磁力/ED2K 资源聚合搜索源",
-      "content_types": ["video", "anime", "music", "novel", "book"],
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
       "resource_types": [
         "115",
         "quark",
@@ -51,80 +68,126 @@
         "magnet",
         "ed2k"
       ],
-      "capabilities": ["resource_search"]
+      "capabilities": [
+        "resource_search"
+      ]
     },
     {
       "id": "emby",
       "name": "Emby",
       "kind": "media_server",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "path": "plugins/emby",
       "description": "Emby 媒体服务器连接、媒体库与计数适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
+      "content_types": [
+        "video",
+        "anime",
+        "music"
+      ],
       "resource_types": [],
-      "capabilities": ["media_server_connection"]
+      "capabilities": [
+        "media_server_connection"
+      ]
     },
     {
       "id": "jellyfin",
       "name": "Jellyfin",
       "kind": "media_server",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "path": "plugins/jellyfin",
       "description": "Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
+      "content_types": [
+        "video",
+        "anime",
+        "music"
+      ],
       "resource_types": [],
-      "capabilities": ["media_server_connection"]
+      "capabilities": [
+        "media_server_connection"
+      ]
     },
     {
       "id": "feiniu",
       "name": "飞牛影视",
       "kind": "media_server",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "path": "plugins/feiniu",
       "description": "飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
+      "content_types": [
+        "video",
+        "anime"
+      ],
       "resource_types": [],
-      "capabilities": ["media_server_connection"]
+      "capabilities": [
+        "media_server_connection"
+      ]
     },
     {
       "id": "jiyingshi",
       "name": "极影视",
       "kind": "media_server",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "path": "plugins/jiyingshi",
       "description": "极影视（UGREEN/NAS 极空间影视服务）连接与媒体库适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
+      "content_types": [
+        "video",
+        "anime"
+      ],
       "resource_types": [],
-      "capabilities": ["media_server_connection"]
+      "capabilities": [
+        "media_server_connection"
+      ]
     },
     {
       "id": "p115",
       "name": "115网盘",
       "kind": "drive_adapter",
-      "version": "1.0.0",
+      "version": "1.1.2",
       "path": "plugins/p115",
       "description": "115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
-      "resource_types": ["115", "magnet", "ed2k"],
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [
+        "115",
+        "magnet",
+        "ed2k"
+      ],
       "capabilities": [
         "drive_read",
         "drive_index",
         "drive_login",
         "link_recognition",
         "linked_share_read",
-        "owned_file_resource"
+        "owned_file_resource",
+        "peer_files",
+        "peer_move",
+        "resource_actions"
       ]
     },
     {
       "id": "quark",
       "name": "夸克网盘",
       "kind": "drive_adapter",
-      "version": "1.0.0",
+      "version": "1.1.1",
       "path": "plugins/quark",
       "description": "夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
-      "resource_types": ["quark"],
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [
+        "quark"
+      ],
       "capabilities": [
+        "resource_actions",
         "drive_read",
         "drive_index",
         "drive_login",
@@ -137,12 +200,21 @@
       "id": "guangya",
       "name": "光鸭网盘",
       "kind": "drive_adapter",
-      "version": "1.0.0",
+      "version": "1.1.1",
       "path": "plugins/guangya",
       "description": "光鸭网盘目录读取、分享浏览、转存与链接识别适配器",
-      "content_types": ["video", "anime", "music", "novel", "book"],
-      "resource_types": ["guangya"],
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [
+        "guangya"
+      ],
       "capabilities": [
+        "resource_actions",
         "drive_read",
         "drive_index",
         "drive_login",
@@ -150,6 +222,164 @@
         "linked_share_read",
         "owned_file_resource"
       ]
+    },
+    {
+      "id": "qbittorrent",
+      "name": "qBittorrent",
+      "kind": "downloader_adapter",
+      "version": "1.0.0",
+      "path": "plugins/qbittorrent",
+      "description": "qBittorrent 下载器连接校验、任务队列控制、下载目录读取与磁力/种子推送适配器",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [
+        "magnet",
+        "torrent"
+      ],
+      "capabilities": [
+        "link_recognition",
+        "resource_actions",
+        "task_queue",
+        "downloader_connection",
+        "drive_read",
+        "host_http"
+      ]
+    },
+    {
+      "id": "torznab_pt",
+      "name": "Torznab / PT 站点",
+      "kind": "resource_source",
+      "version": "1.0.0",
+      "path": "plugins/torznab_pt",
+      "description": "Torznab / PT 站点种子与磁力聚合资源搜索源（支持延迟载荷交付）",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "book"
+      ],
+      "resource_types": [
+        "torrent",
+        "magnet"
+      ],
+      "capabilities": [
+        "resource_search",
+        "host_http"
+      ]
+    },
+    {
+      "id": "telegram-user",
+      "name": "Telegram 个人号",
+      "kind": "resource_source",
+      "version": "1.0.0",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [
+        "115",
+        "quark",
+        "alipan",
+        "baidu",
+        "tianyi",
+        "uc",
+        "123",
+        "xunlei",
+        "mobile",
+        "pikpak",
+        "guangya",
+        "magnet",
+        "ed2k"
+      ],
+      "capabilities": [
+        "resource_search"
+      ],
+      "path": "extensions/telegram-user",
+      "description": "个人号扫码与两步验证，搜索已加入广播频道帖子中的网盘、磁力和 ED2K 资源"
+    },
+    {
+      "id": "telegram-messaging",
+      "name": "Telegram 消息接入",
+      "kind": "messaging_adapter",
+      "version": "1.0.0",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [],
+      "capabilities": [
+        "message_transport"
+      ],
+      "path": "extensions/telegram-messaging",
+      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
+    },
+    {
+      "id": "wechat-messaging",
+      "name": "企业微信应用消息接入",
+      "kind": "messaging_adapter",
+      "version": "1.0.0",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [],
+      "capabilities": [
+        "message_transport"
+      ],
+      "path": "extensions/wechat-messaging",
+      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
+    },
+    {
+      "id": "wecom-aibot-messaging",
+      "name": "企业微信智能机器人消息接入",
+      "kind": "messaging_adapter",
+      "version": "1.0.0",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [],
+      "capabilities": [
+        "message_transport"
+      ],
+      "path": "extensions/wecom-aibot-messaging",
+      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
+    },
+    {
+      "id": "feishu-messaging",
+      "name": "飞书消息接入",
+      "kind": "messaging_adapter",
+      "version": "1.0.0",
+      "content_types": [
+        "video",
+        "anime",
+        "music",
+        "novel",
+        "book"
+      ],
+      "resource_types": [],
+      "capabilities": [
+        "message_transport"
+      ],
+      "path": "extensions/feishu-messaging",
+      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
     }
   ]
 }

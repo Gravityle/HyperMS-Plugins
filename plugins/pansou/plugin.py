@@ -12,8 +12,8 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from hms.auth import AppError
-from hms.resource_sources import ResourceCandidate
+from hms.sdk.v1.errors import AppError
+from hms.sdk.v1.resources import ResourceCandidate
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_UPSTREAM_ITEMS = 2000
@@ -94,6 +94,7 @@ class PanSouPlugin:
     kind = "resource_source"
     version = "1.0.0"
     type_contract_version = 1
+    sdk_version = 1
     content_types = ("video", "anime", "music", "novel", "book")
     resource_types = (
         "115",
@@ -111,6 +112,7 @@ class PanSouPlugin:
         "ed2k",
     )
     capabilities = ("resource_search",)
+    encrypted_config_fields = ("password",)
     config_fields = (
         {"key": "api_url", "label": "PanSou API 地址", "type": "text", "default": "", "sensitive": False},
         {"key": "username", "label": "BasicAuth 用户名", "type": "text", "default": "", "sensitive": False},
@@ -119,7 +121,9 @@ class PanSouPlugin:
 
     @staticmethod
     def validate_config(config):
-        if not isinstance(config, dict) or set(config) - {"api_url", "username", "password"}:
+        if not isinstance(config, dict) or set(config) - {"api_url", "username", "password", "_hms_revision"}:
+            raise AppError("盘搜配置无效", 400, "ConfigurationError")
+        if "_hms_revision" in config and (type(config["_hms_revision"]) is not int or config["_hms_revision"] < 0):
             raise AppError("盘搜配置无效", 400, "ConfigurationError")
         username = config.get("username", "")
         password = config.get("password", "")
@@ -131,7 +135,16 @@ class PanSouPlugin:
             or any(ord(c) < 32 or ord(c) == 127 for c in username)
         ):
             raise AppError("盘搜 BasicAuth 用户名无效", 400, "ConfigurationError")
-        if not isinstance(password, str) or len(password) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in password):
+        if isinstance(password, dict):
+            if (
+                set(password) != {"_hms_secret", "ciphertext"}
+                or password.get("_hms_secret") != "fernet-v1"
+                or not isinstance(password.get("ciphertext"), str)
+                or not 1 <= len(password["ciphertext"]) <= 4096
+                or any(not 33 <= ord(c) <= 126 for c in password["ciphertext"])
+            ):
+                raise AppError("盘搜 BasicAuth 密码无效", 400, "ConfigurationError")
+        elif not isinstance(password, str) or len(password) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in password):
             raise AppError("盘搜 BasicAuth 密码无效", 400, "ConfigurationError")
         value = config.get("api_url", "")
         if not isinstance(value, str) or len(value) > 2048:
@@ -199,6 +212,8 @@ class PanSouPlugin:
     ) -> list[ResourceCandidate]:
         if page is not None or cursor is not None:
             raise AppError("此来源不支持分页")
+        if isinstance(self._password, dict):
+            raise AppError("保存的 PanSou 凭据未解密，请重新配置", 503, "ConfigurationError")
         self.validate_config({"api_url": self._api_url, "username": self._username, "password": self._password})
         if not self._api_url:
             raise AppError("请先配置 PanSou API 地址", 400, "ConfigurationError")

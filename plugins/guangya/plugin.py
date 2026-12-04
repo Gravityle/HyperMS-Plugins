@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -18,30 +19,41 @@ import uuid
 import httpx
 from PIL import Image
 
-from hms.auth import AppError
-from hms.drives.contracts import DriveNode, IndexDrive, ReadDrive
-from hms.drives.file_contracts import FileResource, ReadFileResource
-from hms.drives.numeric_id_map import NumericIdMapper, global_numeric_mapper
-from hms.drives.read_budget import ReadBudget
-from hms.drives.registered_share_playback import RegisteredSharePlaybackContext, RegisteredShareResolution
-from hms.drives.share_contracts import BIGINT_MAX, MAX_TIMESTAMP, ReadShare, ShareInfo, ShareNode
-from hms.drives.share_playback_contracts import SharePlaybackResolution, _rebuild, rebuild_share_playback_context
-from hms.drives.transfer_errors import (
+from hms.sdk.v1.drives import (
+    BIGINT_MAX,
+    CONFLICT,
+    INVALID,
+    MAX_TIMESTAMP,
+    DriveNode,
+    FileResource,
+    IndexDrive,
+    LinkRecognitionError,
+    NumericIdMapper,
+    ReadBudget,
+    ReadDrive,
+    ReadFileResource,
+    ReadShare,
+    RecognitionMatch,
+    RegisteredSharePlaybackContext,
+    RegisteredShareResolution,
+    ShareInfo,
+    ShareNode,
+    SharePlaybackResolution,
     TransferAlreadyReceived,
     TransferInputError,
     TransferRejected,
     TransferUncertain,
+    global_numeric_mapper,
+    playback_user_agent,
+    rebuild_context as _rebuild,
+    rebuild_share_playback_context,
 )
-from hms.playback_user_agent import playback_user_agent
-from hms.plugins.share_recognition_contracts import (
-    CONFLICT,
-    INVALID,
-    LinkRecognitionError,
-    RecognitionMatch,
-)
+from hms.sdk.v1.errors import AppError
 
 GUANGYA_LOGIN_APPS = frozenset({'web', 'android', 'ios'})
 REQUEST_TIMEOUT_SECONDS = 30.0
+GUANGYA_MAX_PAGES = 200
+GUANGYA_CACHE_MAX_SIZE = 10000
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 _VIDEO_SUFFIXES = frozenset({
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "ts", "m2ts",
@@ -996,11 +1008,39 @@ def _raise_for_guangya_http_status(resp: httpx.Response) -> None:
         raise AppError(f"光鸭网盘接口请求失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
 
 
+def _set_bounded_cache(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _raise_for_guangya_body(
+    body: Any,
+    *,
+    not_found_msg: str = "光鸭目录不存在或无法访问",
+    default_msg: str = "读取光鸭目录失败",
+) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise AppError(default_msg, 502, "ExternalServiceError")
+    code = body.get("code")
+    if code not in (None, 0, 200):
+        msg = str(body.get("msg") or body.get("message") or "")
+        lower_msg = msg.lower()
+        if code in (401, 403, 10001, 10002) or any(tok in lower_msg for tok in ("未登录", "过期", "失效", "token")):
+            raise AppError("光鸭网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+        if code == 143 or "不存在" in msg:
+            raise AppError(not_found_msg, 404, "NotFoundError")
+        raise AppError(msg or default_msg, 502, "ExternalServiceError")
+    return body
+
+
 class GuangyaReadAdapter(_ClientOwner):
     """Adapter for reading Guangya Drive folders."""
 
-    _node_info_cache: dict[str, dict[str, Any]] = {}
-    _file_gcid_cache: dict[str, str] = {}
+    _node_info_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    _file_gcid_cache: OrderedDict[str, str] = OrderedDict()
 
     def __init__(
         self,
@@ -1035,7 +1075,7 @@ class GuangyaReadAdapter(_ClientOwner):
             self._path_cache[num_id] = item_path
         gcid = raw_item.get("gcid")
         if isinstance(gcid, str) and gcid:
-            GuangyaReadAdapter._file_gcid_cache[raw_id] = gcid
+            _set_bounded_cache(GuangyaReadAdapter._file_gcid_cache, raw_id, gcid, GUANGYA_CACHE_MAX_SIZE)
         self._mapper.set_meta(num_id, name=name, path=item_path, parent_id=parent_id)
 
         node: DriveNode = {
@@ -1050,7 +1090,7 @@ class GuangyaReadAdapter(_ClientOwner):
             ),
             "is_video": not is_dir and name.rsplit(".", 1)[-1].lower() in _VIDEO_SUFFIXES,
         }
-        GuangyaReadAdapter._node_info_cache[num_id] = dict(node)
+        _set_bounded_cache(GuangyaReadAdapter._node_info_cache, num_id, dict(node), GUANGYA_CACHE_MAX_SIZE)
         return node
 
     async def _post_json(self, client: httpx.AsyncClient, url: str, json_data: dict) -> dict:
@@ -1083,7 +1123,7 @@ class GuangyaReadAdapter(_ClientOwner):
 
         async with self as owner:
             assert owner._client is not None
-            while True:
+            for _ in range(GUANGYA_MAX_PAGES):
                 if self._read_budget is not None:
                     self._read_budget.check()
 
@@ -1104,23 +1144,22 @@ class GuangyaReadAdapter(_ClientOwner):
                         use_fallback = True
                     else:
                         _raise_for_guangya_http_status(resp)
-                        body = resp.json()
-                        code = body.get("code")
-                        if code not in (None, 0, 200):
-                            if code == 143 or "不存在" in str(body.get("msg", "")):
-                                raise AppError("光鸭目录不存在或无法访问", 404, "NotFoundError")
-                            raise AppError(str(body.get("msg") or "读取光鸭目录失败"), 502, "ExternalServiceError")
+                        body = _raise_for_guangya_body(resp.json())
                         data = body.get("data") or {}
                         items = data.get("list") or data.get("items") or []
-                        total = data.get("total", len(items))
+                        total = data.get("total")
+                        page_new = 0
 
                         for it in items:
                             node = self._build_and_cache_node(it, parent_id, parent_path)
                             if node is not None and node["file_id"] not in seen_ids:
                                 seen_ids.add(node["file_id"])
                                 nodes.append(node)
+                                page_new += 1
 
-                        if len(nodes) >= total or not items or len(items) < page_size_new:
+                        if items and page_new == 0:
+                            raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+                        if not items or len(items) < page_size_new or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
                             break
                         page_zero += 1
                         continue
@@ -1144,20 +1183,26 @@ class GuangyaReadAdapter(_ClientOwner):
                 if self._read_budget is not None:
                     self._read_budget.check()
                 _raise_for_guangya_http_status(resp)
-                body = resp.json()
+                body = _raise_for_guangya_body(resp.json())
                 data = body.get("data") or {}
                 items = data.get("list") or data.get("items") or []
-                total = data.get("total", len(items))
+                total = data.get("total")
+                page_new = 0
 
                 for it in items:
                     node = self._build_and_cache_node(it, parent_id, parent_path)
                     if node is not None and node["file_id"] not in seen_ids:
                         seen_ids.add(node["file_id"])
                         nodes.append(node)
+                        page_new += 1
 
-                if len(nodes) >= total or not items or len(items) < page_size_old:
+                if items and page_new == 0:
+                    raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+                if not items or len(items) < page_size_old or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
                     break
                 page_one += 1
+            else:
+                raise AppError("光鸭目录分页超过上限，已中止读取", 502, "ExternalServiceError")
 
         return nodes
 
@@ -1528,7 +1573,7 @@ class GuangyaShareReader(_ClientOwner):
                 cursor: int | None = None
                 page_size = 100
                 new_route_failed = False
-                while True:
+                for _ in range(GUANGYA_MAX_PAGES):
                     if self._read_budget is not None:
                         self._read_budget.check()
                     page_req: dict[str, Any] = {
@@ -1550,10 +1595,12 @@ class GuangyaShareReader(_ClientOwner):
                     if p_resp.status_code == 404:
                         new_route_failed = True
                         break
-                    p_resp.raise_for_status()
-                    p_json = p_resp.json()
-                    if p_json.get("code") not in (None, 0, 200):
-                        raise AppError(str(p_json.get("msg") or "读取光鸭分享列表失败"), 502, "ExternalServiceError")
+                    _raise_for_guangya_http_status(p_resp)
+                    p_json = _raise_for_guangya_body(
+                        p_resp.json(),
+                        not_found_msg="光鸭分享不存在或已失效",
+                        default_msg="读取光鸭分享列表失败",
+                    )
                     data = p_json.get("data") or {}
                     items = data.get("list") or data.get("items") or []
                     total = data.get("total")
@@ -1567,22 +1614,28 @@ class GuangyaShareReader(_ClientOwner):
                     else:
                         next_cursor = None
 
+                    page_new = 0
                     for it in items:
                         node = self._build_and_cache_share_node(it, code, dir_id, parent_path)
                         if node is not None and node.file_id not in seen_ids:
                             seen_ids.add(node.file_id)
                             nodes.append(node)
+                            page_new += 1
 
+                    if items and page_new == 0:
+                        raise AppError("光鸭分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
                     if (
                         not items
                         or has_more is False
                         or next_cursor is None
-                        or (isinstance(total, int) and len(nodes) >= total)
+                        or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total)
                         or (has_more is None and len(items) < page_size)
                         or next_cursor == cursor
                     ):
                         break
                     cursor = next_cursor
+                else:
+                    raise AppError("光鸭分享分页超过上限，已中止读取", 502, "ExternalServiceError")
 
                 if not new_route_failed:
                     return nodes
@@ -1592,7 +1645,7 @@ class GuangyaShareReader(_ClientOwner):
             headers = {"X-Client-Id": CLIENT_ID, "User-Agent": DEFAULT_USER_AGENT}
             page = 1
             page_size = 50
-            while True:
+            for _ in range(GUANGYA_MAX_PAGES):
                 if self._read_budget is not None:
                     self._read_budget.check()
                 resp = await owner._client.post(
@@ -1608,20 +1661,31 @@ class GuangyaShareReader(_ClientOwner):
                 )
                 if self._read_budget is not None:
                     self._read_budget.check()
-                resp.raise_for_status()
-                data = resp.json().get("data") or {}
+                _raise_for_guangya_http_status(resp)
+                body = _raise_for_guangya_body(
+                    resp.json(),
+                    not_found_msg="光鸭分享不存在或已失效",
+                    default_msg="读取光鸭分享列表失败",
+                )
+                data = body.get("data") or {}
                 items = data.get("list") or data.get("items") or []
-                total = data.get("total", len(items))
+                total = data.get("total")
+                page_new = 0
 
                 for it in items:
                     node = self._build_and_cache_share_node(it, code, dir_id, parent_path)
                     if node is not None and node.file_id not in seen_ids:
                         seen_ids.add(node.file_id)
                         nodes.append(node)
+                        page_new += 1
 
-                if len(nodes) >= total or not items or len(items) < page_size:
+                if items and page_new == 0:
+                    raise AppError("光鸭分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+                if not items or len(items) < page_size or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
                     break
                 page += 1
+            else:
+                raise AppError("光鸭分享分页超过上限，已中止读取", 502, "ExternalServiceError")
 
             return nodes
 
@@ -1814,6 +1878,11 @@ class GuangyaTransferAdapter(_ClientOwner):
             except Exception:
                 raise TransferUncertain() from None
 
+    async def transfer_directory(self, *, share_code, receive_code, file_id, directory_id) -> None:
+        # The platform saves a directory by its original item ID, including its subtree.
+        await self.transfer_file(share_code=share_code, receive_code=receive_code,
+                                 file_id=file_id, directory_id=directory_id)
+
     async def transfer_share(
         self,
         *,
@@ -1982,26 +2051,37 @@ async def _list_modern_items(
     ua: str,
 ) -> list[dict[str, Any]]:
     items_all: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     page = 0
     page_size = 100
     headers = _modern_headers(token, ua)
-    while True:
+    for _ in range(GUANGYA_MAX_PAGES):
         resp = await client.post(
             "https://api.guangyapan.com/userres/v1/file/get_file_list",
             json={"parentId": raw_parent_id, "page": page, "pageSize": page_size},
             headers=headers,
         )
-        resp.raise_for_status()
-        body = resp.json()
-        if body.get("code") not in (None, 0, 200):
-            raise AppError(str(body.get("msg") or "读取光鸭目录失败"), 502, "ExternalServiceError")
+        _raise_for_guangya_http_status(resp)
+        body = _raise_for_guangya_body(resp.json())
         data = body.get("data") or {}
         items = data.get("list") or data.get("items") or []
-        total = data.get("total", len(items))
-        items_all.extend(items)
-        if len(items_all) >= total or not items or len(items) < page_size:
+        total = data.get("total")
+        page_new = 0
+        for it in items:
+            raw_id = str(it.get("fileId") or it.get("id") or "")
+            if raw_id:
+                if raw_id in seen_ids:
+                    continue
+                seen_ids.add(raw_id)
+            page_new += 1
+            items_all.append(it)
+        if items and page_new == 0:
+            raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
+        if not items or len(items) < page_size or (isinstance(total, int) and not isinstance(total, bool) and len(items_all) >= total):
             break
         page += 1
+    else:
+        raise AppError("光鸭目录分页超过上限，已中止读取", 502, "ExternalServiceError")
     return items_all
 
 
@@ -2692,15 +2772,43 @@ class GuangyaCloudShareAdapter(_ClientOwner):
 # Plugin entrypoint
 # ---------------------------------------------------------------------------
 
+class GuangyaCompanionAdapter(GuangyaFileResourceAdapter):
+    async def _download(self, resource, maximum):
+        if type(maximum) is not int or not 0<maximum<=64*1024*1024:
+            raise AppError('伴随文件大小限制无效',400)
+        headers=dict(resource.headers)
+        content=bytearray()
+        owner=_ClientOwner(self._client,transport=self._transport)
+        async with owner:
+            async with owner._client.stream('GET',resource.url,headers=headers,follow_redirects=False) as response:
+                if response.status_code!=200:raise AppError('伴随文件下载失败',502)
+                async for chunk in response.aiter_bytes():
+                    content.extend(chunk)
+                    if len(content)>maximum:raise AppError('伴随文件超过大小限制',502)
+        if not content:raise AppError('伴随文件为空',502)
+        return bytes(content)
+
+    async def read_owned(self, *, parent_id,file_id,maximum):
+        resource=await self.resolve(parent_id=parent_id,file_id=file_id)
+        return await self._download(resource,maximum)
+
+    async def read_share(self, *, share_code,receive_code,parent_id,file_id,maximum):
+        resource,_=await _resolve_guangya_share_resource(self._client,parent_id=parent_id,file_id=file_id,
+            share_code=share_code,receive_code=receive_code,credential=self._token,user_agent=DEFAULT_USER_AGENT,transport=self._transport)
+        return await self._download(resource,maximum)
+
+
 class GuangyaPlugin:
     id = 'guangya'
     name = '光鸭网盘'
     kind = 'drive_adapter'
-    version = '1.0.0'
+    version = '1.1.1'
     type_contract_version = 1
+    sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
     resource_types = ('guangya',)
     capabilities = (
+        'resource_actions',
         'drive_read',
         'drive_index',
         'drive_login',
@@ -2720,8 +2828,13 @@ class GuangyaPlugin:
     def recognize_share_link(url: str, access_codes: tuple[str, ...] = ()) -> RecognitionMatch | None:
         return GuangyaRecognitionProvider.recognize_share_link(url, access_codes)
 
+    def resource_actions(self, resource):
+        if resource.get('platform')=='guangya' and resource.get('resource_kind')=='share' and resource.get('plugin_id')==self.id:
+            return [{'action':a,'drive_type':'guangya'} for a in ('transfer','organize')]
+        return []
+
     def drive_adapters(self):
-        return [{'key': 'guangya', 'name': self.name, 'plugin_id': self.id}]
+        return [{'key': 'guangya', 'name': self.name, 'plugin_id': self.id, 'root_id':'0'}]
 
     def drive_login_adapters(self):
         return [{'key': 'guangya', 'name': self.name, 'plugin_id': self.id, 'apps': list(self.login_apps)}]
@@ -2756,6 +2869,14 @@ class GuangyaPlugin:
         return GuangyaFileResourceAdapter(cookie)
 
     @staticmethod
+    def companion_adapter(cookie):
+        return GuangyaCompanionAdapter(cookie)
+
+    @staticmethod
+    def transfer_capabilities():
+        return ('file', 'directory', 'share')
+
+    @staticmethod
     def transfer_adapter(cookie):
         return GuangyaTransferAdapter(cookie)
 
@@ -2767,6 +2888,6 @@ class GuangyaPlugin:
     def parse_and_normalize_cookie(cookie):
         return parse_and_normalize_guangya_cookie(cookie)
 
-    async def verify_cookie(self, cookie):
+    async def verify_cookie(self, cookie, *, transport=None):
         norm_cookie, uid = parse_and_normalize_guangya_cookie(cookie)
-        return await verify_guangya_cookie_account(norm_cookie, uid)
+        return await verify_guangya_cookie_account(norm_cookie, uid, transport=transport)

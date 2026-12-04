@@ -5,8 +5,9 @@
     "id": "p115",
     "name": "115网盘",
     "kind": "drive_adapter",
-    "version": "1.0.0",
+    "version": "1.1.2",
     "type_contract_version": 1,
+    "sdk_version": 1,
     "content_types": [
       "video",
       "anime",
@@ -25,7 +26,11 @@
       "drive_login",
       "link_recognition",
       "linked_share_read",
-      "owned_file_resource"
+      "owned_file_resource",
+      "peer_files",
+      "peer_move",
+      "resource_actions",
+      "task_queue"
     ],
     "config_fields": []
   },

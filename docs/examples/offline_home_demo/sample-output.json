@@ -1,0 +1,140 @@
+{
+  "synthetic_only": true,
+  "recommendations": {
+    "source_key": "offline-demo-movie",
+    "source_name": "离线演示 · 电影",
+    "page": 1,
+    "total": 6,
+    "has_more": true,
+    "items": [
+      {
+        "source_key": "offline-demo-movie",
+        "external_id": "demo-movie-001",
+        "title": "云帆镇的第七封信",
+        "media_type": "movie",
+        "content_type": "video",
+        "year": 2026,
+        "overview": "虚构故事：邮递员和孩子们为小镇修复一座旧信箱。",
+        "genres": [
+          "温馨日常"
+        ],
+        "poster_url": "",
+        "backdrop_url": ""
+      },
+      {
+        "source_key": "offline-demo-movie",
+        "external_id": "demo-movie-002",
+        "title": "星港慢车与纸风筝",
+        "media_type": "movie",
+        "content_type": "video",
+        "year": 2025,
+        "overview": "虚构故事：太空站的慢车司机准备一场纸风筝展览。",
+        "genres": [
+          "科幻想象"
+        ],
+        "poster_url": "",
+        "backdrop_url": ""
+      },
+      {
+        "source_key": "offline-demo-movie",
+        "external_id": "demo-movie-003",
+        "title": "会唱歌的山谷地图",
+        "media_type": "movie",
+        "content_type": "video",
+        "year": 2026,
+        "overview": "虚构故事：两位旅行者循着鸟鸣绘制山谷地图。",
+        "genres": [
+          "旅途探索"
+        ],
+        "poster_url": "",
+        "backdrop_url": ""
+      }
+    ]
+  },
+  "filtered": {
+    "source_key": "offline-demo-movie",
+    "source_name": "离线演示 · 电影",
+    "page": 1,
+    "total": 1,
+    "has_more": false,
+    "items": [
+      {
+        "source_key": "offline-demo-movie",
+        "external_id": "demo-movie-001",
+        "title": "云帆镇的第七封信",
+        "media_type": "movie",
+        "content_type": "video",
+        "year": 2026,
+        "overview": "虚构故事：邮递员和孩子们为小镇修复一座旧信箱。",
+        "genres": [
+          "温馨日常"
+        ],
+        "poster_url": "",
+        "backdrop_url": ""
+      }
+    ]
+  },
+  "details": {
+    "namespace": "offline-demo",
+    "external_id": "demo-movie-001",
+    "source_key": "offline-home-demo",
+    "media_type": "movie",
+    "schema_version": 1,
+    "title": "云帆镇的第七封信",
+    "year": 2026,
+    "original_title": null,
+    "release_date": null,
+    "languages": null,
+    "overview": "虚构故事：邮递员和孩子们为小镇修复一座旧信箱。",
+    "genres": [
+      "温馨日常"
+    ],
+    "cover_url": "",
+    "backdrop_url": "",
+    "external_ids": [
+      {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001"
+      }
+    ],
+    "field_sources": {
+      "title": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      },
+      "year": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      },
+      "overview": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      },
+      "genres": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      },
+      "cover_url": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      },
+      "backdrop_url": {
+        "namespace": "offline-demo",
+        "external_id": "demo-movie-001",
+        "source_key": "offline-home-demo",
+        "media_type": "movie"
+      }
+    },
+    "extension": null
+  }
+}

@@ -1,0 +1,135 @@
+{
+  "format_version": 1,
+  "entrypoint": "plugin.py:OfflineHomeDemoPlugin",
+  "plugin": {
+    "capabilities": [
+      "recommendation",
+      "image_request",
+      "metadata_search"
+    ],
+    "config_fields": [],
+    "content_types": [
+      "video"
+    ],
+    "id": "offline-home-demo",
+    "kind": "poster_source",
+    "name": "纯虚拟影视首页演示",
+    "resource_types": [],
+    "type_contract_version": 1,
+    "version": "1.0.0"
+  },
+  "descriptors": {
+    "sources": [
+      {
+        "key": "offline-demo-movie",
+        "label": "离线演示 · 电影",
+        "plugin_id": "offline-home-demo",
+        "media_type": "movie",
+        "content_types": [
+          "video"
+        ],
+        "filters": [
+          {
+            "key": "category",
+            "label": "分类",
+            "type": "select",
+            "default": "all",
+            "options": [
+              {
+                "key": "all",
+                "label": "全部"
+              },
+              {
+                "key": "family",
+                "label": "温馨日常"
+              },
+              {
+                "key": "scifi",
+                "label": "科幻想象"
+              },
+              {
+                "key": "adventure",
+                "label": "旅途探索"
+              }
+            ]
+          },
+          {
+            "key": "year",
+            "label": "年份",
+            "type": "number",
+            "min": 1,
+            "max": 9999,
+            "step": 1
+          }
+        ],
+        "filter_note": "全量虚拟数据先筛选再分页，每页3项；无图片或媒体文件。"
+      },
+      {
+        "key": "offline-demo-tv",
+        "label": "离线演示 · 剧集",
+        "plugin_id": "offline-home-demo",
+        "media_type": "tv",
+        "content_types": [
+          "video"
+        ],
+        "filters": [
+          {
+            "key": "category",
+            "label": "分类",
+            "type": "select",
+            "default": "all",
+            "options": [
+              {
+                "key": "all",
+                "label": "全部"
+              },
+              {
+                "key": "family",
+                "label": "温馨日常"
+              },
+              {
+                "key": "scifi",
+                "label": "科幻想象"
+              },
+              {
+                "key": "adventure",
+                "label": "旅途探索"
+              }
+            ]
+          },
+          {
+            "key": "year",
+            "label": "年份",
+            "type": "number",
+            "min": 1,
+            "max": 9999,
+            "step": 1
+          }
+        ],
+        "filter_note": "全量虚拟数据先筛选再分页，每页3项；无图片或媒体文件。"
+      }
+    ],
+    "resource_sources": [],
+    "metadata_sources": [
+      {
+        "schema_version": 1,
+        "key": "offline-home-demo",
+        "plugin_id": "offline-home-demo",
+        "label": "纯虚拟影视首页演示",
+        "namespace": "offline-demo",
+        "supported_media_types": [
+          "movie",
+          "tv"
+        ],
+        "capabilities": [
+          "search",
+          "details"
+        ],
+        "configured": true,
+        "default_limit": 20,
+        "max_limit": 20
+      }
+    ],
+    "default_source": "offline-demo-movie"
+  }
+}

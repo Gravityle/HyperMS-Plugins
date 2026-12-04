@@ -9,16 +9,36 @@ from urllib.parse import quote
 
 import httpx
 
-from hms.auth import AppError
-from hms.media_servers.contracts import ConnectionStatus
-from hms.media_servers.count_contracts import ServerCounts, parse_counts
-from hms.media_servers.library_contracts import LibraryItem, LibraryPage
-from hms.media_servers.library_count_contracts import LibraryItemCount
-from hms.media_servers.wire import _close, _parse, validate_base_url as _validate_base_url
+from hms.sdk.v1.errors import AppError
+from hms.sdk.v1.media_servers import (
+    ConnectionStatus,
+    LibraryItem,
+    LibraryItemCount,
+    LibraryPage,
+    SeriesEpisodesQuery,
+    SeriesEpisodesResult,
+    ServerCounts,
+    close_resource as _close,
+    coerce_series_episodes_query,
+    extract_candidate_tmdb_id,
+    normalize_and_dedupe_episodes,
+    normalize_compare_text,
+    parse_counts,
+    parse_json_payload as _parse,
+    select_matching_series_candidate,
+    series_search_terms,
+    validate_base_url as _validate_base_url,
+)
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_LIBRARY_ITEMS = 10000
+SERIES_EPISODE_PAGE_LIMIT = 200
+MAX_SERIES_EPISODE_PAGES = 5
+SERIES_EPISODE_FIELDS = (
+    'ProviderIds,PremiereDate,IndexNumber,ParentIndexNumber,IndexNumberEnd,'
+    'SeasonNumber,EpisodeNumber,Path,FileName,SeriesId,SeriesName,SeasonId'
+)
 AUTH_HEADER = (
     'MediaBrowser Client="HyperMS", Device="HyperMS", '
     'DeviceId="hyperms-feiniu", Version="0.1.0"'
@@ -421,6 +441,267 @@ class FeiniuConnectionAdapter:
         finally:
             await _close(response, sys.exception())
 
+    async def series_episodes(
+        self,
+        query: SeriesEpisodesQuery | dict,
+        *,
+        season_number: int | None = None,
+    ) -> SeriesEpisodesResult:
+        if self._closed:
+            raise RuntimeError('Connection adapter is closed')
+        parsed_query = coerce_series_episodes_query(query, season_number=season_number)
+        async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+            if self._client is not None:
+                return await self._read_series_episodes(self._client, parsed_query)
+            client = httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                                       timeout=REQUEST_TIMEOUT_SECONDS)
+            try:
+                return await self._read_series_episodes(client, parsed_query)
+            finally:
+                await _close(client, sys.exception())
+
+    async def _get_json_dict(
+        self,
+        client: httpx.AsyncClient,
+        session: _AuthSession,
+        url: str,
+        *,
+        params: dict | None = None,
+        allow_404: bool = False,
+    ) -> dict | None:
+        request = httpx.Request('GET', url, params=params, headers={
+            'X-Emby-Token': session.access_token,
+            'X-Emby-Authorization': AUTH_HEADER,
+            'Accept': 'application/json',
+            'Accept-Encoding': 'identity',
+            'User-Agent': 'HyperMS/FeiniuConnection',
+        }, extensions={'timeout': httpx.Timeout(REQUEST_TIMEOUT_SECONDS).as_dict()})
+        response = await client.send(request, stream=True, auth=None, follow_redirects=False)
+        try:
+            if allow_404 and response.status_code == 404:
+                return None
+            if response.status_code == 401:
+                raise RuntimeError('Feiniu authentication failed')
+            if response.status_code == 403:
+                raise RuntimeError('Feiniu access forbidden')
+            if response.status_code != 200:
+                raise RuntimeError(f'Feiniu upstream HTTP {response.status_code}')
+            if (response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json'
+                    or response.headers.get('content-encoding', 'identity').strip().lower() != 'identity'):
+                raise ValueError('Invalid Feiniu content header')
+            declared = response.headers.get('content-length')
+            if declared is not None and (not declared.isascii() or not declared.isdigit()
+                                          or len(declared) > 12 or int(declared) > MAX_RESPONSE_BYTES):
+                raise ValueError('Invalid Feiniu content length')
+            content = bytearray()
+            async for chunk in response.stream:
+                if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise ValueError('Feiniu response exceeded budget')
+                content.extend(chunk)
+            if not content:
+                raise ValueError('Empty Feiniu JSON response')
+            parsed = _parse(content)
+            if not isinstance(parsed, dict):
+                raise ValueError('Invalid Feiniu JSON object')
+            return parsed
+        finally:
+            await _close(response, sys.exception())
+
+    async def _read_series_episodes(
+        self,
+        client: httpx.AsyncClient,
+        query: SeriesEpisodesQuery,
+    ) -> SeriesEpisodesResult:
+        terms = series_search_terms(query)
+        if not terms:
+            return SeriesEpisodesResult(matched=False)
+        session = await self._authenticate(client)
+        if session.state != 'ok':
+            raise RuntimeError(f'Feiniu authentication failed: {session.state}')
+
+        items_url = (
+            f"{self._base_url}/Users/{quote(session.user_id, safe=':-_.~')}/Items"
+            if session.user_id else f'{self._base_url}/Items'
+        )
+        candidates: list[dict] = []
+        seen_ids: set[str] = set()
+        for term in terms:
+            payload = await self._get_json_dict(
+                client,
+                session,
+                items_url,
+                params={
+                    'Recursive': 'true',
+                    'SearchTerm': term,
+                    'IncludeItemTypes': 'Series',
+                    'Fields': 'ProviderIds,OriginalTitle,ProductionYear,ParentId,ChildCount,RecursiveItemCount',
+                    'Limit': 20,
+                },
+            )
+            raw_list = (payload.get('Items') or payload.get('items')) if isinstance(payload, dict) else None
+            if isinstance(raw_list, list):
+                for entry in raw_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get('Id') or entry.get('id') or extract_candidate_tmdb_id(entry) or len(candidates)).strip()
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        candidates.append(entry)
+
+        matched = select_matching_series_candidate(candidates, query)
+        if matched is None:
+            return SeriesEpisodesResult(matched=False)
+        series_id = _safe_user_id(matched.get('Id') or matched.get('id'))
+        if (not series_id
+                or self._password in series_id
+                or self._password.casefold() in series_id.casefold()
+                or session.access_token in series_id
+                or self._base_url.casefold() in series_id.casefold()):
+            return SeriesEpisodesResult(matched=False)
+
+        series_name = str(matched.get('Name') or matched.get('name') or '').strip()
+        norm_series_name = normalize_compare_text(series_name)
+        library_id = _safe_user_id(matched.get('ParentId') or matched.get('parentId'))
+        if not library_id and session.user_id:
+            views = await self._get_json_dict(
+                client,
+                session,
+                f"{self._base_url}/Users/{quote(session.user_id, safe=':-_.~')}/Views",
+                allow_404=True,
+            )
+            raw_views = (views.get('Items') or views.get('items')) if isinstance(views, dict) else None
+            if isinstance(raw_views, list):
+                for view in raw_views[:20]:
+                    if not isinstance(view, dict):
+                        continue
+                    view_id = _safe_user_id(view.get('Id') or view.get('id'))
+                    if not view_id:
+                        continue
+                    v_params: dict = {
+                        'ParentId': view_id,
+                        'Recursive': 'true',
+                        'IncludeItemTypes': 'Series',
+                        'Fields': 'ProviderIds,OriginalTitle,ProductionYear',
+                        'Limit': 50,
+                    }
+                    if series_name:
+                        v_params['SearchTerm'] = series_name
+                    series_page = await self._get_json_dict(
+                        client,
+                        session,
+                        items_url,
+                        params=v_params,
+                        allow_404=True,
+                    )
+                    series_items = (
+                        (series_page.get('Items') or series_page.get('items'))
+                        if isinstance(series_page, dict) else None
+                    )
+                    if not isinstance(series_items, list):
+                        continue
+                    for entry in series_items:
+                        if not isinstance(entry, dict):
+                            continue
+                        entry_id = _safe_user_id(entry.get('Id') or entry.get('id'))
+                        if entry_id == series_id or (
+                            norm_series_name and normalize_compare_text(entry.get('Name') or entry.get('name')) == norm_series_name
+                        ):
+                            library_id = view_id
+                            break
+                    if library_id:
+                        break
+
+        raw_episodes: list[dict] = []
+        reported_total: int | None = None
+        if library_id:
+            start_index = 0
+            for _page in range(MAX_SERIES_EPISODE_PAGES):
+                ep_page = await self._get_json_dict(
+                    client,
+                    session,
+                    items_url,
+                    params={
+                        'ParentId': library_id,
+                        'Recursive': 'true',
+                        'StartIndex': start_index,
+                        'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                        'IncludeItemTypes': 'Episode',
+                        'Fields': SERIES_EPISODE_FIELDS,
+                    },
+                    allow_404=True,
+                )
+                if not isinstance(ep_page, dict):
+                    break
+                page_eps = ep_page.get('Items') if isinstance(ep_page.get('Items'), list) else ep_page.get('items')
+                if not isinstance(page_eps, list) or not page_eps:
+                    break
+                for raw_ep in page_eps:
+                    if not isinstance(raw_ep, dict):
+                        continue
+                    ep_series_id = str(raw_ep.get('SeriesId') or raw_ep.get('seriesId') or '').strip()
+                    ep_series_name = normalize_compare_text(raw_ep.get('SeriesName') or raw_ep.get('seriesName'))
+                    if ep_series_id == series_id or (norm_series_name and ep_series_name == norm_series_name):
+                        raw_episodes.append(raw_ep)
+                fetched = len(page_eps)
+                total = ep_page.get('TotalRecordCount') if type(ep_page.get('TotalRecordCount')) is int else None
+                start_index += fetched
+                if (total is not None and start_index >= total) or fetched < SERIES_EPISODE_PAGE_LIMIT:
+                    break
+
+        if not raw_episodes:
+            shows_url = f"{self._base_url}/Shows/{quote(series_id, safe=':-_.~')}/Episodes"
+            shows_params: dict = {
+                'StartIndex': 0,
+                'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                'Fields': SERIES_EPISODE_FIELDS,
+            }
+            if session.user_id:
+                shows_params['UserId'] = session.user_id
+            shows_page = await self._get_json_dict(
+                client,
+                session,
+                shows_url,
+                params=shows_params,
+                allow_404=True,
+            )
+            if isinstance(shows_page, dict):
+                if type(shows_page.get('TotalRecordCount')) is int and shows_page['TotalRecordCount'] >= 0:
+                    reported_total = shows_page['TotalRecordCount']
+                s_items = shows_page.get('Items') if isinstance(shows_page.get('Items'), list) else shows_page.get('items')
+                if isinstance(s_items, list):
+                    raw_episodes.extend(item for item in s_items if isinstance(item, dict))
+
+        episodes = normalize_and_dedupe_episodes(
+            raw_episodes,
+            season_number=query.season_number,
+            secrets=(self._password, session.access_token, self._base_url),
+        )
+        ep_count = len(episodes)
+        if ep_count == 0 and query.season_number is None:
+            if reported_total is not None and reported_total > 0:
+                ep_count = reported_total
+            else:
+                for fallback_field in ('RecursiveItemCount', 'ChildCount'):
+                    fb_val = matched.get(fallback_field)
+                    if type(fb_val) is int and fb_val > 0:
+                        ep_count = fb_val
+                        break
+
+        cand_tmdb = extract_candidate_tmdb_id(matched) or query.tmdb_id
+        if (self._password in cand_tmdb
+                or self._password.casefold() in cand_tmdb.casefold()
+                or session.access_token in cand_tmdb
+                or self._base_url.casefold() in cand_tmdb.casefold()):
+            cand_tmdb = ''
+
+        return SeriesEpisodesResult(
+            matched=True,
+            series_id=series_id,
+            tmdb_id=cand_tmdb,
+            episode_count=ep_count,
+            episodes=episodes,
+        )
+
 
 class FeiniuPlugin:
     """Feiniu (飞牛影视) configuration metadata and capability facade; credentials are resolved by the core."""
@@ -428,9 +709,10 @@ class FeiniuPlugin:
     id = 'feiniu'
     name = '飞牛影视'
     kind = 'media_server'
-    version = '1.0.0'
+    version = '1.0.2'
     type_contract_version = 1
-    content_types = ('video', 'anime', 'music', 'novel', 'book')
+    sdk_version = 1
+    content_types = ('video', 'anime')
     resource_types = ()
     capabilities = ('media_server_connection',)
     encrypted_config_fields = ('password',)
@@ -478,4 +760,8 @@ class FeiniuPlugin:
 
     @staticmethod
     def library_count_adapter(base_url, credentials, password=None):
+        return FeiniuConnectionAdapter(base_url, credentials, password)
+
+    @staticmethod
+    def series_episodes_adapter(base_url, credentials, password=None):
         return FeiniuConnectionAdapter(base_url, credentials, password)
