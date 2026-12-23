@@ -6,7 +6,10 @@ import base64
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import formatdate
+import hashlib
 from hashlib import sha256
+import hmac
 import io
 import json
 import re
@@ -15,6 +18,7 @@ from typing import Any, Callable
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import uuid
+import xml.etree.ElementTree as ET
 
 import httpx
 from PIL import Image
@@ -741,31 +745,126 @@ def _parse_expire_at(raw_expiry: Any) -> int | None:
     return None
 
 
-def _extract_access_token(cookie_or_token: str) -> str:
-    token_str = cookie_or_token.strip()
+def _sanitize_cred_value(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value.strip() if 32 <= ord(ch) <= 126 and ch != ";")
+    return cleaned.strip()
+
+
+def _extract_jwt_exp(token: str) -> int | None:
+    parts = token.split(".") if isinstance(token, str) else []
+    if len(parts) != 3:
+        return None
+    try:
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+        if isinstance(claims, dict):
+            return _parse_expire_at(claims.get("exp"))
+    except Exception:
+        return None
+    return None
+
+
+def _parse_guangya_credential(raw_cookie: str) -> dict[str, Any]:
+    token_str = raw_cookie.strip() if isinstance(raw_cookie, str) else ""
+    access_token = ""
+    refresh_token = ""
+    expires_at: int | None = None
+    device_id = ""
     if token_str.startswith("{") and token_str.endswith("}"):
         try:
             parsed = json.loads(token_str)
-            if isinstance(parsed, dict) and "access_token" in parsed:
-                return str(parsed["access_token"])
+            if isinstance(parsed, dict):
+                data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+                access_token = _sanitize_cred_value(
+                    str(data.get("access_token") or data.get("accessToken") or "")
+                )
+                refresh_token = _sanitize_cred_value(
+                    str(data.get("refresh_token") or data.get("refreshToken") or "")
+                )
+                device_id = _sanitize_cred_value(
+                    str(data.get("device_id") or data.get("deviceId") or "")
+                )
+                expires_at = _parse_expire_at(data.get("expires_at") or data.get("expiresAt"))
+                if expires_at is None:
+                    raw_exp_in = data.get("expires_in") or data.get("expiresIn")
+                    if raw_exp_in is not None:
+                        try:
+                            exp_in = int(raw_exp_in)
+                            if exp_in > 0:
+                                expires_at = int(time.time()) + exp_in
+                        except (TypeError, ValueError):
+                            pass
         except Exception:
             pass
-    if token_str.lower().startswith("bearer "):
-        return token_str[7:].strip()
-    if "access_token=" in token_str:
+    elif token_str.lower().startswith("bearer "):
+        access_token = _sanitize_cred_value(token_str[7:])
+    elif "=" in token_str:
+        kv: dict[str, str] = {}
         for part in token_str.split(";"):
             part = part.strip()
-            if part.startswith("access_token="):
-                return part.split("=", 1)[1].strip()
-    return token_str
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kv[k.strip().lower()] = v.strip()
+        access_token = _sanitize_cred_value(kv.get("access_token") or kv.get("accesstoken") or "")
+        refresh_token = _sanitize_cred_value(kv.get("refresh_token") or kv.get("refreshtoken") or "")
+        device_id = _sanitize_cred_value(kv.get("device_id") or kv.get("deviceid") or "")
+        expires_at = _parse_expire_at(kv.get("expires_at") or kv.get("expiresat"))
+        if not access_token:
+            access_token = _sanitize_cred_value(token_str)
+    else:
+        access_token = _sanitize_cred_value(token_str)
+
+    if expires_at is None and access_token:
+        expires_at = _extract_jwt_exp(access_token)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": expires_at,
+        "device_id": device_id,
+    }
+
+
+def _serialize_guangya_credential(
+    access_token: str,
+    *,
+    refresh_token: str = "",
+    expires_at: int | None = None,
+    device_id: str = "",
+) -> str:
+    clean_access = _sanitize_cred_value(access_token)
+    clean_refresh = _sanitize_cred_value(refresh_token)
+    clean_device = _sanitize_cred_value(device_id)
+    if not clean_refresh:
+        return f"access_token={clean_access}" if clean_access else ""
+    parts = [f"access_token={clean_access}", f"refresh_token={clean_refresh}"]
+    if isinstance(expires_at, int) and expires_at > 0:
+        parts.append(f"expires_at={expires_at}")
+    if clean_device:
+        parts.append(f"device_id={clean_device}")
+    return "; ".join(parts)
+
+
+def _extract_access_token(cookie_or_token: str) -> str:
+    return str(_parse_guangya_credential(cookie_or_token).get("access_token") or "")
 
 
 def parse_and_normalize_guangya_cookie(raw_cookie: str) -> tuple[str, str]:
     if not isinstance(raw_cookie, str) or not raw_cookie.strip() or len(raw_cookie) > 16384:
         raise AppError("光鸭凭证格式无效", 400, "ValidationError")
-    token = _extract_access_token(raw_cookie)
+    parsed = _parse_guangya_credential(raw_cookie)
+    token = parsed["access_token"]
     if not token or len(token) < 8:
         raise AppError("光鸭凭证缺少有效的 Access Token", 400, "ValidationError")
+    if parsed["refresh_token"]:
+        serialized = _serialize_guangya_credential(
+            token,
+            refresh_token=parsed["refresh_token"],
+            expires_at=parsed["expires_at"],
+            device_id=parsed["device_id"],
+        )
+        return serialized, ""
     return token, ""
 
 
@@ -773,6 +872,8 @@ class GuangyaLoginAdapter(_ClientOwner):
     """Guangya QR code / Device Code login adapter."""
 
     _token_cache: dict[str, str] = {}
+    _refresh_token_cache: dict[str, str] = {}
+    _expires_at_cache: dict[str, int] = {}
     _device_id_cache: dict[str, str] = {}
     _sub_cache: dict[str, str] = {}
 
@@ -857,10 +958,25 @@ class GuangyaLoginAdapter(_ClientOwner):
                 res_data = resp.json() if isinstance(resp.json(), dict) else {}
                 data = res_data.get("data") if isinstance(res_data.get("data"), dict) else res_data
                 access_token = data.get("access_token") or res_data.get("access_token")
+                refresh_token = data.get("refresh_token") or res_data.get("refresh_token")
+                expires_in = data.get("expires_in") or res_data.get("expires_in")
                 sub = data.get("sub") or res_data.get("sub")
                 if access_token:
                     GuangyaLoginAdapter._token_cache[device_code] = str(access_token)
                     GuangyaLoginAdapter._device_id_cache[device_code] = device_id
+                    if refresh_token:
+                        GuangyaLoginAdapter._refresh_token_cache[device_code] = str(refresh_token)
+                    exp_at: int | None = None
+                    if expires_in is not None:
+                        try:
+                            if int(expires_in) > 0:
+                                exp_at = int(time.time()) + int(expires_in)
+                        except (TypeError, ValueError):
+                            exp_at = None
+                    if exp_at is None:
+                        exp_at = _extract_jwt_exp(str(access_token))
+                    if exp_at is not None:
+                        GuangyaLoginAdapter._expires_at_cache[device_code] = exp_at
                     if sub:
                         GuangyaLoginAdapter._sub_cache[device_code] = str(sub)
                     return "confirmed"
@@ -888,11 +1004,13 @@ class GuangyaLoginAdapter(_ClientOwner):
 
     async def result(self, uid: str, app: str = "web") -> dict:
         access_token = GuangyaLoginAdapter._token_cache.get(uid)
+        refresh_token = GuangyaLoginAdapter._refresh_token_cache.get(uid, "")
+        expires_at = GuangyaLoginAdapter._expires_at_cache.get(uid)
+        device_id = GuangyaLoginAdapter._device_id_cache.get(uid, uuid.uuid4().hex)
         cached_sub = GuangyaLoginAdapter._sub_cache.get(uid, "")
         async with self as owner:
             assert owner._client is not None
             if not access_token:
-                device_id = GuangyaLoginAdapter._device_id_cache.get(uid, uuid.uuid4().hex)
                 url = "https://account.guangyapan.com/v1/auth/token"
                 headers = {
                     "User-Agent": DEFAULT_USER_AGENT,
@@ -912,9 +1030,24 @@ class GuangyaLoginAdapter(_ClientOwner):
                     res_data = resp.json() if isinstance(resp.json(), dict) else {}
                     data = res_data.get("data") if isinstance(res_data.get("data"), dict) else res_data
                     token_candidate = data.get("access_token") or res_data.get("access_token")
+                    rt_candidate = data.get("refresh_token") or res_data.get("refresh_token")
+                    exp_in = data.get("expires_in") or res_data.get("expires_in")
                     if token_candidate:
                         access_token = str(token_candidate)
                         GuangyaLoginAdapter._token_cache[uid] = access_token
+                        if rt_candidate:
+                            refresh_token = str(rt_candidate)
+                            GuangyaLoginAdapter._refresh_token_cache[uid] = refresh_token
+                        if exp_in is not None:
+                            try:
+                                if int(exp_in) > 0:
+                                    expires_at = int(time.time()) + int(exp_in)
+                            except (TypeError, ValueError):
+                                pass
+                        if expires_at is None:
+                            expires_at = _extract_jwt_exp(access_token)
+                        if expires_at is not None:
+                            GuangyaLoginAdapter._expires_at_cache[uid] = expires_at
                         sub = data.get("sub") or res_data.get("sub")
                         if sub:
                             cached_sub = str(sub)
@@ -923,7 +1056,12 @@ class GuangyaLoginAdapter(_ClientOwner):
             if not access_token:
                 raise AppError("光鸭扫码登录尚未确认完成", 409, "ConflictError")
 
-            cookie_str = f"access_token={access_token}"
+            cookie_str = _serialize_guangya_credential(
+                access_token,
+                refresh_token=refresh_token,
+                expires_at=expires_at,
+                device_id=device_id,
+            )
             acc_info = await verify_guangya_cookie_account(
                 cookie_str,
                 parsed_uid=cached_sub,
@@ -941,6 +1079,68 @@ class GuangyaLoginAdapter(_ClientOwner):
             }
 
 
+async def refresh_guangya_cookie(
+    raw_cookie: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    """Exchange Guangya OAuth2 refresh_token for a fresh access_token bundle."""
+    parsed = _parse_guangya_credential(raw_cookie)
+    refresh_token = parsed["refresh_token"]
+    if not refresh_token:
+        return None
+    device_id = parsed["device_id"] or uuid.uuid4().hex
+    url = "https://account.guangyapan.com/v1/auth/token"
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "x-client-id": CLIENT_ID,
+        "x-sdk-version": "9.1.3",
+        "x-protocol-version": "301",
+        "x-device-id": device_id,
+        "Content-Type": "application/json",
+    }
+    body = {
+        "client_id": CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+    owner = _ClientOwner(client, transport=transport)
+    try:
+        async with owner:
+            assert owner._client is not None
+            resp = await owner._client.post(url, json=body, headers=headers)
+            if not 200 <= resp.status_code < 300:
+                return None
+            res_data = resp.json() if isinstance(resp.json(), dict) else {}
+            data = res_data.get("data") if isinstance(res_data.get("data"), dict) else res_data
+            new_access = _sanitize_cred_value(str(data.get("access_token") or res_data.get("access_token") or ""))
+            if not new_access or len(new_access) < 8:
+                return None
+            new_refresh = _sanitize_cred_value(
+                str(data.get("refresh_token") or res_data.get("refresh_token") or "")
+            ) or refresh_token
+            expires_at: int | None = _parse_expire_at(data.get("expires_at") or res_data.get("expires_at"))
+            if expires_at is None:
+                raw_exp_in = data.get("expires_in") or res_data.get("expires_in")
+                if raw_exp_in is not None:
+                    try:
+                        if int(raw_exp_in) > 0:
+                            expires_at = int(time.time()) + int(raw_exp_in)
+                    except (TypeError, ValueError):
+                        expires_at = None
+            if expires_at is None:
+                expires_at = _extract_jwt_exp(new_access)
+            return _serialize_guangya_credential(
+                new_access,
+                refresh_token=new_refresh,
+                expires_at=expires_at,
+                device_id=device_id,
+            )
+    except Exception:
+        return None
+
+
 async def verify_guangya_cookie_account(
     cookie: str,
     parsed_uid: str = "",
@@ -948,7 +1148,8 @@ async def verify_guangya_cookie_account(
     client: httpx.AsyncClient | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
-    token, _ = parse_and_normalize_guangya_cookie(cookie)
+    norm_cookie, _ = parse_and_normalize_guangya_cookie(cookie)
+    token = _extract_access_token(norm_cookie)
     owner = _ClientOwner(client, transport=transport)
     try:
         async with owner:
@@ -1036,6 +1237,34 @@ def _raise_for_guangya_body(
     return body
 
 
+def _extract_guangya_total(data: dict[str, Any]) -> int | None:
+    candidate = data.get("total")
+    if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
+        return candidate
+    return None
+
+
+def _extract_guangya_has_more(data: dict[str, Any]) -> bool | None:
+    for key in ("hasMore", "has_more", "hasNext", "has_next"):
+        val = data.get(key)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _extract_guangya_items(data: dict[str, Any], *, error_msg: str) -> list[dict[str, Any]]:
+    raw_items = data.get("list")
+    if raw_items is None or raw_items == []:
+        alt_items = data.get("items")
+        if alt_items is not None:
+            raw_items = alt_items
+    if raw_items is None:
+        return []
+    if not isinstance(raw_items, list):
+        raise AppError(error_msg, 502, "ExternalServiceError")
+    return raw_items
+
+
 class GuangyaReadAdapter(_ClientOwner):
     """Adapter for reading Guangya Drive folders."""
 
@@ -1115,6 +1344,7 @@ class GuangyaReadAdapter(_ClientOwner):
 
         nodes: list[DriveNode] = []
         seen_ids: set[str] = set()
+        declared_total: int | None = None
         page_zero = 0
         page_one = 1
         page_size_new = 100
@@ -1146,8 +1376,11 @@ class GuangyaReadAdapter(_ClientOwner):
                         _raise_for_guangya_http_status(resp)
                         body = _raise_for_guangya_body(resp.json())
                         data = body.get("data") or {}
-                        items = data.get("list") or data.get("items") or []
-                        total = data.get("total")
+                        items = _extract_guangya_items(data, error_msg="光鸭目录分页列表格式无效")
+                        total = _extract_guangya_total(data)
+                        if total is not None:
+                            declared_total = max(declared_total, total) if declared_total is not None else total
+                        has_more = _extract_guangya_has_more(data)
                         page_new = 0
 
                         for it in items:
@@ -1159,7 +1392,15 @@ class GuangyaReadAdapter(_ClientOwner):
 
                         if items and page_new == 0:
                             raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                        if not items or len(items) < page_size_new or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
+                        if declared_total is not None and len(nodes) < declared_total and (
+                            not items or len(items) < page_size_new or has_more is False
+                        ):
+                            raise AppError("光鸭目录分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                        if has_more is True and (not items or len(items) < page_size_new):
+                            raise AppError("光鸭目录分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+                        if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
+                            break
+                        if has_more is False or not items or len(items) < page_size_new:
                             break
                         page_zero += 1
                         continue
@@ -1185,8 +1426,11 @@ class GuangyaReadAdapter(_ClientOwner):
                 _raise_for_guangya_http_status(resp)
                 body = _raise_for_guangya_body(resp.json())
                 data = body.get("data") or {}
-                items = data.get("list") or data.get("items") or []
-                total = data.get("total")
+                items = _extract_guangya_items(data, error_msg="光鸭目录分页列表格式无效")
+                total = _extract_guangya_total(data)
+                if total is not None:
+                    declared_total = max(declared_total, total) if declared_total is not None else total
+                has_more = _extract_guangya_has_more(data)
                 page_new = 0
 
                 for it in items:
@@ -1198,7 +1442,15 @@ class GuangyaReadAdapter(_ClientOwner):
 
                 if items and page_new == 0:
                     raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                if not items or len(items) < page_size_old or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
+                if declared_total is not None and len(nodes) < declared_total and (
+                    not items or len(items) < page_size_old or has_more is False
+                ):
+                    raise AppError("光鸭目录分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                if has_more is True and (not items or len(items) < page_size_old):
+                    raise AppError("光鸭目录分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+                if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
+                    break
+                if has_more is False or not items or len(items) < page_size_old:
                     break
                 page_one += 1
             else:
@@ -1571,6 +1823,7 @@ class GuangyaShareReader(_ClientOwner):
             share_token = await self._get_share_access_token(owner._client, code, passcode, headers_new)
             if share_token is not None:
                 cursor: int | None = None
+                declared_total: int | None = None
                 page_size = 100
                 new_route_failed = False
                 for _ in range(GUANGYA_MAX_PAGES):
@@ -1602,11 +1855,15 @@ class GuangyaShareReader(_ClientOwner):
                         default_msg="读取光鸭分享列表失败",
                     )
                     data = p_json.get("data") or {}
-                    items = data.get("list") or data.get("items") or []
-                    total = data.get("total")
-                    has_more = data.get("hasMore")
+                    items = _extract_guangya_items(data, error_msg="光鸭分享分页列表格式无效")
+                    total = _extract_guangya_total(data)
+                    if total is not None:
+                        declared_total = max(declared_total, total) if declared_total is not None else total
+                    has_more = _extract_guangya_has_more(data)
                     raw_next = data.get("cursor")
-                    if isinstance(raw_next, int):
+                    if raw_next is None:
+                        raw_next = data.get("nextCursor") if data.get("nextCursor") is not None else data.get("next_cursor")
+                    if isinstance(raw_next, int) and not isinstance(raw_next, bool):
                         next_cursor = raw_next if raw_next > 0 else None
                     elif isinstance(raw_next, str) and raw_next.isdigit():
                         val = int(raw_next)
@@ -1624,15 +1881,23 @@ class GuangyaShareReader(_ClientOwner):
 
                     if items and page_new == 0:
                         raise AppError("光鸭分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                    if (
+                    incomplete_total = declared_total is not None and len(nodes) < declared_total
+                    if has_more is True and (not items or next_cursor is None or next_cursor == cursor):
+                        raise AppError("光鸭分享分页声明仍有后续数据但缺少有效游标或返回空页", 502, "ExternalServiceError")
+                    if incomplete_total and (
                         not items
                         or has_more is False
                         or next_cursor is None
-                        or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total)
-                        or (has_more is None and len(items) < page_size)
                         or next_cursor == cursor
+                        or (has_more is None and len(items) < page_size)
                     ):
+                        raise AppError("光鸭分享分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                    if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
                         break
+                    if has_more is False or not items or (has_more is None and len(items) < page_size):
+                        break
+                    if next_cursor is None or next_cursor == cursor:
+                        raise AppError("光鸭分享分页缺少有效下一页游标，已中止读取", 502, "ExternalServiceError")
                     cursor = next_cursor
                 else:
                     raise AppError("光鸭分享分页超过上限，已中止读取", 502, "ExternalServiceError")
@@ -1642,6 +1907,7 @@ class GuangyaShareReader(_ClientOwner):
 
             nodes.clear()
             seen_ids.clear()
+            declared_total = None
             headers = {"X-Client-Id": CLIENT_ID, "User-Agent": DEFAULT_USER_AGENT}
             page = 1
             page_size = 50
@@ -1668,8 +1934,11 @@ class GuangyaShareReader(_ClientOwner):
                     default_msg="读取光鸭分享列表失败",
                 )
                 data = body.get("data") or {}
-                items = data.get("list") or data.get("items") or []
-                total = data.get("total")
+                items = _extract_guangya_items(data, error_msg="光鸭分享分页列表格式无效")
+                total = _extract_guangya_total(data)
+                if total is not None:
+                    declared_total = max(declared_total, total) if declared_total is not None else total
+                has_more = _extract_guangya_has_more(data)
                 page_new = 0
 
                 for it in items:
@@ -1681,7 +1950,15 @@ class GuangyaShareReader(_ClientOwner):
 
                 if items and page_new == 0:
                     raise AppError("光鸭分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                if not items or len(items) < page_size or (isinstance(total, int) and not isinstance(total, bool) and len(nodes) >= total):
+                if declared_total is not None and len(nodes) < declared_total and (
+                    not items or len(items) < page_size or has_more is False
+                ):
+                    raise AppError("光鸭分享分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                if has_more is True and (not items or len(items) < page_size):
+                    raise AppError("光鸭分享分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+                if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
+                    break
+                if has_more is False or not items or len(items) < page_size:
                     break
                 page += 1
             else:
@@ -2052,6 +2329,7 @@ async def _list_modern_items(
 ) -> list[dict[str, Any]]:
     items_all: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    declared_total: int | None = None
     page = 0
     page_size = 100
     headers = _modern_headers(token, ua)
@@ -2064,8 +2342,11 @@ async def _list_modern_items(
         _raise_for_guangya_http_status(resp)
         body = _raise_for_guangya_body(resp.json())
         data = body.get("data") or {}
-        items = data.get("list") or data.get("items") or []
-        total = data.get("total")
+        items = _extract_guangya_items(data, error_msg="光鸭目录分页列表格式无效")
+        total = _extract_guangya_total(data)
+        if total is not None:
+            declared_total = max(declared_total, total) if declared_total is not None else total
+        has_more = _extract_guangya_has_more(data)
         page_new = 0
         for it in items:
             raw_id = str(it.get("fileId") or it.get("id") or "")
@@ -2077,7 +2358,15 @@ async def _list_modern_items(
             items_all.append(it)
         if items and page_new == 0:
             raise AppError("光鸭目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-        if not items or len(items) < page_size or (isinstance(total, int) and not isinstance(total, bool) and len(items_all) >= total):
+        if declared_total is not None and len(items_all) < declared_total and (
+            not items or len(items) < page_size or has_more is False
+        ):
+            raise AppError("光鸭目录分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+        if has_more is True and (not items or len(items) < page_size):
+            raise AppError("光鸭目录分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+        if declared_total is not None and len(items_all) >= declared_total and has_more is not True:
+            break
+        if has_more is False or not items or len(items) < page_size:
             break
         page += 1
     else:
@@ -2798,11 +3087,1201 @@ class GuangyaCompanionAdapter(GuangyaFileResourceAdapter):
         return await self._download(resource,maximum)
 
 
+_STRM_PLAIN_FIELD_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_STRM_B64_FIELD_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
+def _strm_enc_field(value: object, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError('Invalid STRM field')
+    if value == '':
+        if allow_empty:
+            return ''
+        raise ValueError('Empty STRM field')
+    if len(value) > 1024:
+        raise ValueError('STRM field too long')
+    if _STRM_PLAIN_FIELD_RE.fullmatch(value) is not None:
+        return value
+    encoded = base64.urlsafe_b64encode(value.encode('utf-8')).decode('ascii').rstrip('=')
+    return '~' + encoded
+
+
+def _strm_dec_field(encoded: str, *, allow_empty: bool = False) -> str:
+    if type(encoded) is not str:
+        raise ValueError('Invalid STRM field')
+    if encoded == '':
+        if allow_empty:
+            return ''
+        raise ValueError('Empty STRM field')
+    if encoded.startswith('~'):
+        b64 = encoded[1:]
+        if not b64 or _STRM_B64_FIELD_RE.fullmatch(b64) is None:
+            raise ValueError('Invalid encoded STRM field')
+        raw_bytes = base64.urlsafe_b64decode(b64 + '=' * (-len(b64) % 4))
+        if base64.urlsafe_b64encode(raw_bytes).decode('ascii').rstrip('=') != b64:
+            raise ValueError('Non-canonical STRM field')
+        decoded = raw_bytes.decode('utf-8')
+        if not decoded or len(decoded) > 1024:
+            raise ValueError('Invalid decoded STRM field')
+        return decoded
+    if len(encoded) > 1024 or _STRM_PLAIN_FIELD_RE.fullmatch(encoded) is None:
+        raise ValueError('Invalid plain STRM field')
+    return encoded
+
+
+# ---------------------------------------------------------------------------
+# Guangya peer file & peer move adapters (in-memory rapid/streaming OSS upload)
+# ---------------------------------------------------------------------------
+
+_GUANGYA_DIRECT_MEM_LIMIT = 64 * 1024 * 1024
+_GUANGYA_SINGLE_PUT_LIMIT = 10 * 1024 * 1024
+_GUANGYA_PART_SIZE = 8 * 1024 * 1024
+_GUANGYA_MAX_CHALLENGE_BYTES = 8 * 1024 * 1024
+_GUANGYA_TRUSTED_OSS_SUFFIXES = (".guangyapan.com", ".aliyuncs.com")
+_GUANGYA_MAX_OSS_PARTS = 10_000
+
+
+def _guangya_upload_headers(token: str, device_id: str = "", user_agent: str = DEFAULT_USER_AGENT) -> dict[str, str]:
+    headers = _modern_headers(token, user_agent)
+    if device_id:
+        headers["did"] = device_id
+    return headers
+
+
+def _guangya_node_dict(file_id: str, parent_id: str, name: str, is_dir: bool, size_bytes: int) -> dict[str, Any]:
+    return {
+        "file_id": str(file_id),
+        "parent_id": str(parent_id),
+        "name": str(name),
+        "is_dir": bool(is_dir),
+        "size_bytes": max(0, int(size_bytes or 0)),
+        "sha1": "",
+        "pickcode": "",
+    }
+
+
+def _guangya_parse_range(byte_range: object) -> tuple[int, int]:
+    if not isinstance(byte_range, str):
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    match = re.fullmatch(r"(\d{1,20})-(\d{1,20})", byte_range.strip())
+    if not match:
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    start, end = int(match.group(1)), int(match.group(2))
+    if not 0 <= start <= end or end - start >= _GUANGYA_MAX_CHALLENGE_BYTES:
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    return start, end
+
+
+def _guangya_validate_source_url(url: object) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise AppError("源文件地址无效", 502, "ExternalServiceError")
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise AppError("源文件地址无效", 502, "ExternalServiceError")
+    return url.strip()
+
+
+def _guangya_build_oss_url_and_resource(full_endpoint: str, bucket_name: str, object_path: str) -> tuple[str, str]:
+    raw_ep = (full_endpoint or "").strip()
+    if not raw_ep:
+        raise AppError("光鸭上传地址缺失", 502, "ExternalServiceError")
+    if "://" not in raw_ep:
+        raw_ep = "https://" + raw_ep
+    parsed = urlsplit(raw_ep)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise AppError("光鸭上传地址无效", 502, "ExternalServiceError")
+    if not host.endswith(_GUANGYA_TRUSTED_OSS_SUFFIXES):
+        raise AppError("光鸭上传域名不受信任", 502, "ExternalServiceError")
+    clean_obj = (object_path or "").lstrip("/")
+    if not clean_obj or "\\" in clean_obj or any(ord(c) < 32 for c in clean_obj):
+        raise AppError("光鸭上传对象路径无效", 502, "ExternalServiceError")
+    if any(seg == ".." for seg in clean_obj.split("/")):
+        raise AppError("光鸭上传对象路径无效", 502, "ExternalServiceError")
+    bucket = (bucket_name or "").strip()
+    if not bucket and "." in host:
+        first_label = host.split(".", 1)[0]
+        if first_label and not first_label.startswith("oss-"):
+            bucket = first_label
+    upload_url = f"{raw_ep.rstrip('/')}/{clean_obj}"
+    canonical_resource = f"/{bucket}/{clean_obj}" if bucket else f"/{clean_obj}"
+    return upload_url, canonical_resource
+
+
+def _guangya_encode_callback_header(value: Any) -> str:
+    if isinstance(value, dict) and value:
+        return base64.b64encode(json.dumps(value, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ""
+        if stripped.startswith("{"):
+            return base64.b64encode(stripped.encode("utf-8")).decode("ascii")
+        return stripped
+    return ""
+
+
+def _guangya_oss_sign_headers(
+    *,
+    method: str,
+    canonical_resource: str,
+    access_key_id: str,
+    access_key_secret: str,
+    security_token: str,
+    content_type: str = "",
+    content_md5: str = "",
+    extra_oss_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    date_str = formatdate(usegmt=True)
+    oss_headers: dict[str, str] = {}
+    if security_token:
+        oss_headers["x-oss-security-token"] = security_token
+    if extra_oss_headers:
+        for key, val in extra_oss_headers.items():
+            if val:
+                oss_headers[key.lower()] = val
+    canon_oss = "".join(f"{k}:{oss_headers[k]}\n" for k in sorted(oss_headers))
+    string_to_sign = f"{method.upper()}\n{content_md5}\n{content_type}\n{date_str}\n{canon_oss}{canonical_resource}"
+    sig = base64.b64encode(
+        hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+    ).decode("ascii")
+    headers: dict[str, str] = {
+        "Date": date_str,
+        "Authorization": f"OSS {access_key_id}:{sig}",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    if content_md5:
+        headers["Content-MD5"] = content_md5
+    headers.update(oss_headers)
+    return headers
+
+
+def _guangya_complete_multipart_xml(parts: list[tuple[int, str]]) -> bytes:
+    root = ET.Element("CompleteMultipartUpload")
+    for part_num, etag in parts:
+        part_el = ET.SubElement(root, "Part")
+        ET.SubElement(part_el, "PartNumber").text = str(part_num)
+        clean_etag = etag.strip().strip('"')
+        ET.SubElement(part_el, "ETag").text = f'"{clean_etag}"'
+    return ET.tostring(root, encoding="utf-8", xml_declaration=False)
+
+
+def _guangya_extract_upload_id(xml_text: str) -> str:
+    if not isinstance(xml_text, str) or len(xml_text) > 1024 * 1024:
+        return ""
+    upper = xml_text.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        return ""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return ""
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "UploadId" and elem.text:
+            return elem.text.strip()
+    return ""
+
+
+def _guangya_next_conflict_name(name: str, existing: dict[str, Any]) -> str:
+    if name not in existing:
+        return name
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    counter = 1
+    while True:
+        candidate = f"{stem} ({counter}){ext}"
+        if candidate not in existing:
+            return candidate
+        counter += 1
+
+
+def _guangya_receipt(
+    *,
+    status: str,
+    mode: str,
+    parent_id: str,
+    name: str,
+    size_bytes: int,
+    file_id: str = "",
+    sha1: str = "",
+    reason: str = "",
+    message: str = "",
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "mode": mode,
+        "reason": reason,
+        "message": message,
+        "file_id": file_id,
+        "parent_id": parent_id,
+        "name": name,
+        "size_bytes": size_bytes,
+        "sha1": sha1.upper() if sha1 else "",
+        "pickcode": "",
+    }
+
+
+def _guangya_safe_json(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        parsed = resp.json()
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+class GuangyaPeerFileAdapter(GuangyaFileResourceAdapter):
+    """Peer file reader adapter exposing stat/list/resolve/challenge for Guangya."""
+
+    async def stat_file(self, *, file_id: str, checkpoint) -> dict[str, Any]:
+        checkpoint()
+        fid_str = str(file_id or "")
+        if fid_str == "0":
+            return _guangya_node_dict("0", "", "根目录", True, 0)
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", fid_str):
+            raise AppError("光鸭文件标识无效", 400, "ValidationError")
+        raw_id = self._mapper.from_numeric_id(fid_str)
+        async with self as owner:
+            assert owner._client is not None
+            resp = await owner._client.post(
+                "https://api.guangyapan.com/userres/v1/file/get_file_detail",
+                json={"fileId": raw_id},
+                headers=_modern_headers(self._token),
+            )
+            checkpoint()
+            _raise_for_guangya_http_status(resp)
+            body = _raise_for_guangya_body(
+                _guangya_safe_json(resp),
+                not_found_msg="光鸭文件或目录不存在",
+                default_msg="获取光鸭文件详情失败",
+            )
+            d = body.get("data") if isinstance(body.get("data"), dict) else {}
+            finfo = d.get("fileInfo") if isinstance(d.get("fileInfo"), dict) else d
+            rname = _clean_text(finfo.get("fileName") or finfo.get("name") or "")
+            if not rname:
+                raise AppError("光鸭文件或目录不存在", 404, "NotFoundError")
+            actual_raw = str(finfo.get("fileId") or finfo.get("id") or raw_id)
+            num_fid = self._mapper.to_numeric_id(actual_raw)
+            raw_pdir = str(finfo.get("parentId") or "")
+            parent_num_id = self._mapper.to_numeric_id(raw_pdir) if raw_pdir and raw_pdir != "0" else "0"
+            is_dir = bool(
+                finfo.get("resType") == 2
+                or finfo.get("isDir") is True
+                or finfo.get("type") in ("dir", 2)
+            )
+            size_bytes = 0 if is_dir else int(finfo.get("fileSize") or finfo.get("size") or 0)
+            gcid = finfo.get("gcid")
+            if isinstance(gcid, str) and gcid:
+                _set_bounded_cache(GuangyaReadAdapter._file_gcid_cache, actual_raw, gcid, GUANGYA_CACHE_MAX_SIZE)
+            parent_meta = self._mapper.get_meta(parent_num_id)
+            parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+            item_path = f"{parent_path.rstrip('/')}/{rname}"
+            self._mapper.set_meta(num_fid, name=rname, path=item_path, parent_id=parent_num_id)
+            return _guangya_node_dict(num_fid, parent_num_id, rname, is_dir, size_bytes)
+
+    async def list_children(self, *, parent_id: str, checkpoint) -> list[dict[str, Any]]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        rows = await self.browse(pid)
+        checkpoint()
+        return [
+            _guangya_node_dict(
+                str(row["file_id"]),
+                str(row.get("parent_id") or pid),
+                str(row["name"]),
+                bool(row.get("is_dir")),
+                int(row.get("size_bytes") or 0),
+            )
+            for row in rows
+        ]
+
+    async def resolve(self, *, node: dict, user_agent: str, checkpoint) -> dict[str, Any]:
+        checkpoint()
+        file_id = str((node or {}).get("file_id") or "")
+        parent_id = str((node or {}).get("parent_id") or "0")
+        if not file_id:
+            raise AppError("光鸭文件标识无效", 400, "ValidationError")
+        ua = user_agent or DEFAULT_USER_AGENT
+        resource = await super().resolve(parent_id=parent_id, file_id=file_id, user_agent=ua)
+        checkpoint()
+        return {
+            "file_id": str(resource.file_id),
+            "parent_id": str(resource.parent_id),
+            "name": str(resource.name or (node or {}).get("name") or "file"),
+            "size_bytes": int(resource.size_bytes or (node or {}).get("size_bytes") or 0),
+            "url": resource.url,
+            "headers": dict(resource.headers or {"User-Agent": ua}),
+            "expires_at": resource.expires_at,
+            "drive_type": "guangya",
+        }
+
+    async def challenge(self, *, node: dict, challenge: dict, user_agent: str, checkpoint) -> str:
+        if not isinstance(challenge, dict) or challenge.get("algorithm") != "sha1":
+            raise AppError("不支持此文件校验方式", 400, "ValidationError")
+        start, end = _guangya_parse_range(challenge.get("range", ""))
+        byte_range = f"{start}-{end}"
+        expected_len = end - start + 1
+        resource = await self.resolve(node=node, user_agent=user_agent, checkpoint=checkpoint)
+        src_url = _guangya_validate_source_url(resource.get("url"))
+        checkpoint()
+        headers = {**dict(resource.get("headers") or {}), "Range": f"bytes={byte_range}"}
+        async with self as owner:
+            assert owner._client is not None
+            async with owner._client.stream("GET", src_url, headers=headers, follow_redirects=False) as response:
+                content_range = response.headers.get("content-range", "").split("/")[0].strip().lower()
+                if response.status_code != 206 or content_range != f"bytes {byte_range}":
+                    raise AppError("源文件分片校验读取失败", 502, "ExternalServiceError")
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    checkpoint()
+                    content.extend(chunk)
+                    if len(content) > _GUANGYA_MAX_CHALLENGE_BYTES:
+                        raise AppError("源文件分片校验大小超出限制", 502, "ExternalServiceError")
+        if len(content) != expected_len:
+            raise AppError("源文件分片校验长度不匹配", 502, "ExternalServiceError")
+        checkpoint()
+        return hashlib.sha1(content).hexdigest().upper()
+
+
+class GuangyaPeerMoveAdapter(GuangyaReadAdapter):
+    """Peer move adapter uploading into Guangya via flash-upload check and in-memory OSS STS."""
+
+    def __init__(
+        self,
+        cookie: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        read_budget: ReadBudget | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        super().__init__(cookie, client, read_budget=read_budget, transport=transport)
+        self._device_id = str(_parse_guangya_credential(cookie).get("device_id") or "")
+
+    async def _poll_task_file_id(
+        self,
+        client: httpx.AsyncClient,
+        api_headers: dict[str, str],
+        task_id: str,
+        checkpoint,
+    ) -> str:
+        if not task_id:
+            return ""
+        for attempt in range(5):
+            if attempt > 0:
+                await asyncio.sleep(0.5)
+            checkpoint()
+            try:
+                resp = await client.post(
+                    "https://api.guangyapan.com/userres/v1/file/get_info_by_task_id",
+                    json={"taskId": task_id},
+                    headers=api_headers,
+                )
+            except httpx.HTTPError:
+                continue
+            if not 200 <= resp.status_code < 300:
+                continue
+            body = _guangya_safe_json(resp)
+            if body.get("code") not in (None, 0, 200):
+                continue
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            finfo = data.get("fileInfo") if isinstance(data.get("fileInfo"), dict) else {}
+            raw_fid = str(data.get("fileId") or data.get("id") or finfo.get("fileId") or finfo.get("id") or "")
+            if raw_fid:
+                return raw_fid
+        return ""
+
+    async def _verify_uploaded_file(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        raw_fid: str,
+        parent_id: str,
+        raw_parent: str,
+        expected_name: str,
+        expected_size: int,
+        expected_md5: str = "",
+        expected_sha1: str = "",
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        checkpoint=None,
+    ) -> dict[str, Any] | None:
+        if not raw_fid or raw_fid in exclude_ids:
+            return None
+        num_fid = self._mapper.to_numeric_id(raw_fid)
+        if not num_fid or num_fid in exclude_ids:
+            return None
+        try:
+            resp = await client.post(
+                "https://api.guangyapan.com/userres/v1/file/get_file_detail",
+                json={"fileId": raw_fid},
+                headers=_modern_headers(self._token),
+            )
+            if checkpoint is not None:
+                checkpoint()
+            _raise_for_guangya_http_status(resp)
+            body = _raise_for_guangya_body(
+                _guangya_safe_json(resp),
+                not_found_msg="光鸭文件或目录不存在",
+                default_msg="获取光鸭文件详情失败",
+            )
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TaskCancelled":
+                raise
+            return None
+        d = body.get("data") if isinstance(body.get("data"), dict) else {}
+        finfo = d.get("fileInfo") if isinstance(d.get("fileInfo"), dict) else d
+        if not isinstance(finfo, dict):
+            return None
+        actual_raw = str(finfo.get("fileId") or finfo.get("id") or "")
+        if not actual_raw or actual_raw != raw_fid or actual_raw in exclude_ids:
+            return None
+        actual_num = self._mapper.to_numeric_id(actual_raw)
+        if not actual_num or actual_num in exclude_ids:
+            return None
+        if finfo.get("resType") == 2 or finfo.get("isDir") is True or finfo.get("type") in ("dir", 2):
+            return None
+        actual_parent = str(finfo.get("parentId") if finfo.get("parentId") is not None else "")
+        if raw_parent == "":
+            if actual_parent not in ("", "0"):
+                return None
+        elif actual_parent != raw_parent:
+            return None
+        actual_name = _clean_text(finfo.get("fileName") or finfo.get("name") or "")
+        if actual_name != expected_name:
+            return None
+        if expected_size > 0:
+            raw_size = finfo.get("fileSize") if "fileSize" in finfo else finfo.get("size")
+            if isinstance(raw_size, bool):
+                return None
+            if type(raw_size) is int:
+                actual_size = raw_size
+            elif isinstance(raw_size, str) and raw_size.isdigit():
+                actual_size = int(raw_size)
+            else:
+                return None
+            if actual_size != expected_size:
+                return None
+        actual_md5 = str(finfo.get("md5") or "").lower()
+        if expected_md5 and actual_md5 and actual_md5 != expected_md5.lower():
+            return None
+        actual_sha1 = str(finfo.get("sha1") or finfo.get("sha") or "").upper()
+        if expected_sha1 and actual_sha1 and actual_sha1 != expected_sha1.upper():
+            return None
+        return finfo
+
+    async def _find_file_id_by_name(
+        self,
+        client: httpx.AsyncClient,
+        raw_parent: str,
+        target_name: str,
+        *,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        expected_size: int = 0,
+        expected_md5: str = "",
+        expected_sha1: str = "",
+        parent_id: str = "0",
+        checkpoint=None,
+    ) -> str:
+        try:
+            items = await _list_modern_items(client, self._token, raw_parent, DEFAULT_USER_AGENT)
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TaskCancelled":
+                raise
+            return ""
+        for it in items:
+            if it.get("resType") == 2 or it.get("isDir") is True or it.get("type") in ("dir", 2):
+                continue
+            if _clean_text(it.get("fileName") or it.get("name") or "") != target_name:
+                continue
+            raw_fid = str(it.get("fileId") or it.get("id") or "")
+            if not raw_fid or raw_fid in exclude_ids:
+                continue
+            if self._mapper.to_numeric_id(raw_fid) in exclude_ids:
+                continue
+            if expected_size > 0:
+                raw_size = it.get("fileSize") if "fileSize" in it else it.get("size")
+                if isinstance(raw_size, bool):
+                    continue
+                if type(raw_size) is int:
+                    item_size = raw_size
+                elif isinstance(raw_size, str) and raw_size.isdigit():
+                    item_size = int(raw_size)
+                else:
+                    continue
+                if item_size != expected_size:
+                    continue
+            verified = await self._verify_uploaded_file(
+                client,
+                raw_fid=raw_fid,
+                parent_id=parent_id,
+                raw_parent=raw_parent,
+                expected_name=target_name,
+                expected_size=expected_size,
+                expected_md5=expected_md5,
+                expected_sha1=expected_sha1,
+                exclude_ids=exclude_ids,
+                checkpoint=checkpoint,
+            )
+            if verified is not None:
+                return raw_fid
+        return ""
+
+    async def _confirm_uploaded_file(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        raw_fid: str,
+        parent_id: str,
+        raw_parent: str,
+        upload_name: str,
+        final_name: str,
+        size_bytes: int,
+        expected_md5: str,
+        expected_sha1: str,
+        exclude_ids: set[str] | frozenset[str],
+        mode: str,
+        checkpoint,
+    ) -> dict[str, Any]:
+        if raw_fid:
+            verified = await self._verify_uploaded_file(
+                client,
+                raw_fid=raw_fid,
+                parent_id=parent_id,
+                raw_parent=raw_parent,
+                expected_name=upload_name,
+                expected_size=size_bytes,
+                expected_md5=expected_md5,
+                expected_sha1=expected_sha1,
+                exclude_ids=exclude_ids,
+                checkpoint=checkpoint,
+            )
+            if verified is None:
+                return _guangya_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=parent_id,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason="unverified_new_file",
+                    message="新上传文件未通过核验，已保留原文件",
+                )
+        else:
+            raw_fid = await self._find_file_id_by_name(
+                client,
+                raw_parent,
+                upload_name,
+                exclude_ids=exclude_ids,
+                expected_size=size_bytes,
+                expected_md5=expected_md5,
+                expected_sha1=expected_sha1,
+                parent_id=parent_id,
+                checkpoint=checkpoint,
+            )
+            if not raw_fid:
+                return _guangya_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=parent_id,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason="unverified_new_file",
+                    message="新上传文件未通过核验，已保留原文件",
+                )
+        new_fid = self._mapper.to_numeric_id(raw_fid)
+        if not new_fid or new_fid in exclude_ids:
+            return _guangya_receipt(
+                status="failed",
+                mode="failed",
+                parent_id=parent_id,
+                name=final_name,
+                size_bytes=size_bytes,
+                reason="unverified_new_file",
+                message="新上传文件未通过核验，已保留原文件",
+            )
+        return _guangya_receipt(
+            status="succeeded",
+            mode=mode,
+            parent_id=parent_id,
+            name=final_name,
+            size_bytes=size_bytes,
+            file_id=new_fid,
+            sha1=expected_sha1,
+        )
+
+    async def _oss_put_object(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        upload_url: str,
+        canon_resource: str,
+        ak: str,
+        sk: str,
+        sts: str,
+        callback_headers: dict[str, str],
+        data: bytes,
+        checkpoint,
+    ) -> None:
+        headers = _guangya_oss_sign_headers(
+            method="PUT",
+            canonical_resource=canon_resource,
+            access_key_id=ak,
+            access_key_secret=sk,
+            security_token=sts,
+            content_type="application/octet-stream",
+            extra_oss_headers=callback_headers,
+        )
+        resp = await client.put(upload_url, content=data, headers=headers, follow_redirects=False)
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"光鸭对象上传失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        checkpoint()
+
+    async def _oss_initiate_multipart(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        upload_url: str,
+        canon_resource: str,
+        ak: str,
+        sk: str,
+        sts: str,
+    ) -> str:
+        headers = _guangya_oss_sign_headers(
+            method="POST",
+            canonical_resource=f"{canon_resource}?uploads",
+            access_key_id=ak,
+            access_key_secret=sk,
+            security_token=sts,
+        )
+        resp = await client.post(f"{upload_url}?uploads", headers=headers, follow_redirects=False)
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"光鸭分片上传初始化失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        upload_id = _guangya_extract_upload_id(resp.text)
+        if not upload_id:
+            raise AppError("光鸭分片上传初始化未返回 UploadId", 502, "ExternalServiceError")
+        return upload_id
+
+    async def _oss_upload_part(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        upload_url: str,
+        canon_resource: str,
+        upload_id: str,
+        part_num: int,
+        ak: str,
+        sk: str,
+        sts: str,
+        data: bytes,
+        checkpoint,
+    ) -> str:
+        query = f"partNumber={part_num}&uploadId={upload_id}"
+        headers = _guangya_oss_sign_headers(
+            method="PUT",
+            canonical_resource=f"{canon_resource}?{query}",
+            access_key_id=ak,
+            access_key_secret=sk,
+            security_token=sts,
+            content_type="application/octet-stream",
+        )
+        resp = await client.put(f"{upload_url}?{query}", content=data, headers=headers, follow_redirects=False)
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"光鸭分片上传失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        etag = resp.headers.get("etag") or resp.headers.get("ETag") or ""
+        if not etag:
+            raise AppError("光鸭分片上传未返回 ETag", 502, "ExternalServiceError")
+        checkpoint()
+        return etag
+
+    async def _oss_complete_multipart(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        upload_url: str,
+        canon_resource: str,
+        upload_id: str,
+        ak: str,
+        sk: str,
+        sts: str,
+        callback_headers: dict[str, str],
+        parts: list[tuple[int, str]],
+        checkpoint,
+    ) -> None:
+        xml_bytes = _guangya_complete_multipart_xml(parts)
+        content_md5 = base64.b64encode(hashlib.md5(xml_bytes).digest()).decode("ascii")
+        query = f"uploadId={upload_id}"
+        headers = _guangya_oss_sign_headers(
+            method="POST",
+            canonical_resource=f"{canon_resource}?{query}",
+            access_key_id=ak,
+            access_key_secret=sk,
+            security_token=sts,
+            content_type="application/xml",
+            content_md5=content_md5,
+            extra_oss_headers=callback_headers,
+        )
+        resp = await client.post(f"{upload_url}?{query}", content=xml_bytes, headers=headers, follow_redirects=False)
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"光鸭分片合并失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        checkpoint()
+
+    async def ensure_folder(self, *, parent_id: str, name: str, checkpoint) -> tuple[str, bool]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", pid):
+            raise AppError("目录标识无效", 400, "ValidationError")
+        clean_name = _clean_text(name)
+        if not clean_name:
+            raise AppError("目录名称无效", 400, "ValidationError")
+        raw_parent = "" if pid == "0" else self._mapper.from_numeric_id(pid)
+        api_headers = _guangya_upload_headers(self._token, self._device_id)
+        async with self as owner:
+            assert owner._client is not None
+            client = owner._client
+            existing_items = await _list_modern_items(client, self._token, raw_parent, DEFAULT_USER_AGENT)
+            for it in existing_items:
+                is_dir = bool(it.get("resType") == 2 or it.get("isDir") is True or it.get("type") in ("dir", 2))
+                if is_dir and _clean_text(it.get("fileName") or it.get("name") or "") == clean_name:
+                    raw_fid = str(it.get("fileId") or it.get("id") or "")
+                    if raw_fid:
+                        num_fid = self._mapper.to_numeric_id(raw_fid)
+                        parent_meta = self._mapper.get_meta(pid)
+                        parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+                        self._mapper.set_meta(num_fid, name=clean_name, path=f"{parent_path.rstrip('/')}/{clean_name}", parent_id=pid)
+                        return num_fid, False
+            c_resp = await client.post(
+                "https://api.guangyapan.com/userres/v1/file/create_dir",
+                json={"parentId": raw_parent, "dirName": clean_name, "failIfNameExist": False},
+                headers=api_headers,
+            )
+            checkpoint()
+            _raise_for_guangya_http_status(c_resp)
+            c_body = _guangya_safe_json(c_resp)
+            c_data = c_body.get("data") if isinstance(c_body.get("data"), dict) else {}
+            raw_fid = str(c_data.get("fileId") or c_data.get("id") or "")
+            created = True
+            if not raw_fid or c_body.get("code") == 159:
+                refreshed = await _list_modern_items(client, self._token, raw_parent, DEFAULT_USER_AGENT)
+                for it in refreshed:
+                    is_dir = bool(it.get("resType") == 2 or it.get("isDir") is True or it.get("type") in ("dir", 2))
+                    if is_dir and _clean_text(it.get("fileName") or it.get("name") or "") == clean_name:
+                        raw_fid = str(it.get("fileId") or it.get("id") or "")
+                        created = False
+                        break
+            if not raw_fid:
+                raise AppError(str(c_body.get("msg") or "无法创建光鸭目录"), 502, "ExternalServiceError")
+            num_fid = self._mapper.to_numeric_id(raw_fid)
+            parent_meta = self._mapper.get_meta(pid)
+            parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+            item_path = f"{parent_path.rstrip('/')}/{clean_name}"
+            self._path_cache[num_fid] = item_path
+            self._mapper.set_meta(num_fid, name=clean_name, path=item_path, parent_id=pid)
+            return num_fid, created
+
+    async def list_existing_files(self, *, parent_id: str, checkpoint) -> dict[str, dict[str, Any]]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        rows = await self.browse(pid)
+        existing: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row.get("is_dir"):
+                continue
+            name = row.get("name")
+            if isinstance(name, str) and name:
+                existing[name] = _guangya_node_dict(str(row["file_id"]), pid, name, False, int(row.get("size_bytes") or 0))
+        return existing
+
+    async def rapid_transfer_file(
+        self,
+        *,
+        target: dict,
+        parent_id: str,
+        challenge,
+        checkpoint,
+        conflict_policy: str = "skip",
+        existing_files: dict[str, dict] | None = None,
+        download=None,
+        allow_direct_fallback: bool = False,
+    ) -> dict[str, Any]:
+        del challenge, allow_direct_fallback
+        pid = str(parent_id or "0")
+        raw_name = target.get("name") if isinstance(target, dict) else ""
+        raw_size = target.get("size_bytes") if isinstance(target, dict) else 0
+        size_bytes = raw_size if type(raw_size) is int and raw_size > 0 else 0
+        name = _clean_text(str(raw_name or ""))
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", pid) or not name or size_bytes <= 0:
+            return _guangya_receipt(
+                status="failed",
+                mode="failed",
+                parent_id=pid,
+                name=name or str(raw_name or ""),
+                size_bytes=size_bytes,
+                reason="invalid_target",
+                message="缺少有效的文件名、大小或目标目录",
+            )
+        if conflict_policy not in ("skip", "rename", "overwrite"):
+            raise AppError("不支持的冲突处理策略", 400, "ValidationError")
+
+        checkpoint()
+        if existing_files is None:
+            existing_files = await self.list_existing_files(parent_id=pid, checkpoint=checkpoint)
+        final_name = name
+        upload_name = name
+        existing = existing_files.get(name) if isinstance(existing_files, dict) else None
+        if existing is not None:
+            if conflict_policy == "skip":
+                return _guangya_receipt(
+                    status="skipped",
+                    mode="skipped",
+                    parent_id=pid,
+                    name=name,
+                    size_bytes=size_bytes,
+                    file_id=str(existing.get("file_id") or ""),
+                    reason="already_exists",
+                    message="目标目录已存在同名文件",
+                )
+            if conflict_policy == "rename":
+                final_name = _guangya_next_conflict_name(name, existing_files)
+                upload_name = final_name
+
+        checksums = target.get("checksums") if isinstance(target, dict) and isinstance(target.get("checksums"), dict) else {}
+        expected_sha1 = str((target.get("sha1") if isinstance(target, dict) else "") or checksums.get("sha1") or "").upper()
+        exclude_ids: set[str] = set()
+        if existing is not None:
+            old_num_id = str(existing.get("file_id") or "")
+            if old_num_id:
+                exclude_ids.add(old_num_id)
+                try:
+                    old_raw_id = self._mapper.from_numeric_id(old_num_id)
+                    if old_raw_id:
+                        exclude_ids.add(str(old_raw_id))
+                except Exception:
+                    pass
+
+        if download is None:
+            return _guangya_receipt(
+                status="failed",
+                mode="failed",
+                parent_id=pid,
+                name=final_name,
+                size_bytes=size_bytes,
+                reason="download_required",
+                message="光鸭上传需要开启回源读取以计算摘要或上传文件",
+            )
+
+        resource = await download()
+        checkpoint()
+        src_url = _guangya_validate_source_url((resource or {}).get("url"))
+        src_headers = dict((resource or {}).get("headers") or {})
+        raw_parent = "" if pid == "0" else self._mapper.from_numeric_id(pid)
+        api_headers = _guangya_upload_headers(self._token, self._device_id)
+
+        async with self as owner:
+            assert owner._client is not None
+            client = owner._client
+            buf: bytearray | None = None
+            md5_hex = ""
+
+            if size_bytes <= _GUANGYA_DIRECT_MEM_LIMIT:
+                buf = bytearray()
+                md5_h = hashlib.md5()
+                async with client.stream("GET", src_url, headers=src_headers, follow_redirects=False) as src_resp:
+                    if src_resp.status_code != 200:
+                        return _guangya_receipt(
+                            status="failed",
+                            mode="failed",
+                            parent_id=pid,
+                            name=final_name,
+                            size_bytes=size_bytes,
+                            reason="source_download_failed",
+                            message=f"源文件读取失败（HTTP {src_resp.status_code}）",
+                        )
+                    async for chunk in src_resp.aiter_bytes(1024 * 1024):
+                        checkpoint()
+                        if len(buf) + len(chunk) > _GUANGYA_DIRECT_MEM_LIMIT:
+                            return _guangya_receipt(
+                                status="failed",
+                                mode="failed",
+                                parent_id=pid,
+                                name=final_name,
+                                size_bytes=size_bytes,
+                                reason="source_size_mismatch",
+                                message="源文件大小超出内存直传限制",
+                            )
+                        buf.extend(chunk)
+                        md5_h.update(chunk)
+                if len(buf) != size_bytes:
+                    return _guangya_receipt(
+                        status="failed",
+                        mode="failed",
+                        parent_id=pid,
+                        name=final_name,
+                        size_bytes=size_bytes,
+                        reason="source_size_mismatch",
+                        message="源文件实际大小与元数据不一致",
+                    )
+                md5_hex = md5_h.hexdigest()
+
+            res_payload: dict[str, Any] = {"fileSize": size_bytes}
+            if md5_hex:
+                res_payload["md5"] = md5_hex
+            tok_resp = await client.post(
+                "https://api.guangyapan.com/userres/v2/get_res_center_token",
+                json={
+                    "capacity": 30,
+                    "name": upload_name,
+                    "parentId": raw_parent,
+                    "res": res_payload,
+                },
+                headers=api_headers,
+            )
+            checkpoint()
+            if tok_resp.status_code in (401, 403):
+                raise AppError("光鸭网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+            tok_body = _guangya_safe_json(tok_resp)
+            tok_code = tok_body.get("code")
+            tok_msg = str(tok_body.get("msg") or tok_body.get("message") or "")
+            if tok_code in (401, 403, 10001, 10002):
+                raise AppError("光鸭网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+            data = tok_body.get("data") if isinstance(tok_body.get("data"), dict) else {}
+            task_id = str(data.get("taskId") or "")
+            creds = data.get("creds") if isinstance(data.get("creds"), dict) else {}
+
+            is_flash = tok_code == 156 or (
+                tok_code in (None, 0, 200)
+                and (bool(data.get("canFlashUpload")) or (not creds and bool(data.get("fileId") or data.get("id"))))
+            )
+            if is_flash:
+                raw_fid = str(data.get("fileId") or data.get("id") or "")
+                if not raw_fid and task_id:
+                    raw_fid = await self._poll_task_file_id(client, api_headers, task_id, checkpoint)
+                return await self._confirm_uploaded_file(
+                    client,
+                    raw_fid=raw_fid,
+                    parent_id=pid,
+                    raw_parent=raw_parent,
+                    upload_name=upload_name,
+                    final_name=final_name,
+                    size_bytes=size_bytes,
+                    expected_md5=md5_hex,
+                    expected_sha1=expected_sha1,
+                    exclude_ids=exclude_ids,
+                    mode="instant_reuse",
+                    checkpoint=checkpoint,
+                )
+
+            if tok_resp.status_code >= 400 or tok_code not in (None, 0, 200):
+                reason = f"guangya_error_{tok_code}" if tok_code not in (None, 0) else f"http_{tok_resp.status_code}"
+                return _guangya_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=pid,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason=reason,
+                    message=tok_msg or f"获取光鸭上传凭证失败（HTTP {tok_resp.status_code}）",
+                )
+
+            ak = str(creds.get("accessKeyID") or creds.get("accessKeyId") or "")
+            sk = str(creds.get("secretAccessKey") or creds.get("accessKeySecret") or "")
+            sts = str(creds.get("sessionToken") or creds.get("securityToken") or "")
+            full_endpoint = str(data.get("fullEndPoint") or data.get("endpoint") or "")
+            bucket_name = str(data.get("bucketName") or "")
+            object_path = str(data.get("objectPath") or "")
+            if not (ak and sk and full_endpoint and object_path):
+                return _guangya_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=pid,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason="missing_upload_creds",
+                    message=tok_msg or "光鸭未返回有效的上传凭证",
+                )
+
+            upload_url, canon_resource = _guangya_build_oss_url_and_resource(full_endpoint, bucket_name, object_path)
+            callback_headers: dict[str, str] = {}
+            cb_var_val = _guangya_encode_callback_header(data.get("callbackVar"))
+            if cb_var_val:
+                callback_headers["x-oss-callback-var"] = cb_var_val
+            cb_val = _guangya_encode_callback_header(data.get("callback"))
+            if cb_val:
+                callback_headers["x-oss-callback"] = cb_val
+
+            if buf is not None:
+                if size_bytes <= _GUANGYA_SINGLE_PUT_LIMIT:
+                    await self._oss_put_object(
+                        client,
+                        upload_url=upload_url,
+                        canon_resource=canon_resource,
+                        ak=ak,
+                        sk=sk,
+                        sts=sts,
+                        callback_headers=callback_headers,
+                        data=bytes(buf),
+                        checkpoint=checkpoint,
+                    )
+                else:
+                    part_size = _GUANGYA_PART_SIZE
+                    if size_bytes > part_size * _GUANGYA_MAX_OSS_PARTS:
+                        part_size = (size_bytes + _GUANGYA_MAX_OSS_PARTS - 1) // _GUANGYA_MAX_OSS_PARTS
+                    upload_id = await self._oss_initiate_multipart(
+                        client,
+                        upload_url=upload_url,
+                        canon_resource=canon_resource,
+                        ak=ak,
+                        sk=sk,
+                        sts=sts,
+                    )
+                    parts: list[tuple[int, str]] = []
+                    part_num = 1
+                    for offset in range(0, len(buf), part_size):
+                        etag = await self._oss_upload_part(
+                            client,
+                            upload_url=upload_url,
+                            canon_resource=canon_resource,
+                            upload_id=upload_id,
+                            part_num=part_num,
+                            ak=ak,
+                            sk=sk,
+                            sts=sts,
+                            data=bytes(buf[offset:offset + part_size]),
+                            checkpoint=checkpoint,
+                        )
+                        parts.append((part_num, etag))
+                        part_num += 1
+                    await self._oss_complete_multipart(
+                        client,
+                        upload_url=upload_url,
+                        canon_resource=canon_resource,
+                        upload_id=upload_id,
+                        ak=ak,
+                        sk=sk,
+                        sts=sts,
+                        callback_headers=callback_headers,
+                        parts=parts,
+                        checkpoint=checkpoint,
+                    )
+            else:
+                part_size = _GUANGYA_PART_SIZE
+                if size_bytes > part_size * _GUANGYA_MAX_OSS_PARTS:
+                    part_size = (size_bytes + _GUANGYA_MAX_OSS_PARTS - 1) // _GUANGYA_MAX_OSS_PARTS
+                upload_id = await self._oss_initiate_multipart(
+                    client,
+                    upload_url=upload_url,
+                    canon_resource=canon_resource,
+                    ak=ak,
+                    sk=sk,
+                    sts=sts,
+                )
+                parts = []
+                chunk_buf = bytearray()
+                part_num = 1
+                total_sent = 0
+                async with client.stream("GET", src_url, headers=src_headers, follow_redirects=False) as src_resp:
+                    if src_resp.status_code != 200:
+                        return _guangya_receipt(
+                            status="failed",
+                            mode="failed",
+                            parent_id=pid,
+                            name=final_name,
+                            size_bytes=size_bytes,
+                            reason="source_download_failed",
+                            message=f"源文件读取失败（HTTP {src_resp.status_code}）",
+                        )
+                    async for block in src_resp.aiter_bytes(1024 * 1024):
+                        checkpoint()
+                        chunk_buf.extend(block)
+                        total_sent += len(block)
+                        while len(chunk_buf) >= part_size:
+                            piece = bytes(chunk_buf[:part_size])
+                            del chunk_buf[:part_size]
+                            etag = await self._oss_upload_part(
+                                client,
+                                upload_url=upload_url,
+                                canon_resource=canon_resource,
+                                upload_id=upload_id,
+                                part_num=part_num,
+                                ak=ak,
+                                sk=sk,
+                                sts=sts,
+                                data=piece,
+                                checkpoint=checkpoint,
+                            )
+                            parts.append((part_num, etag))
+                            part_num += 1
+                if chunk_buf:
+                    etag = await self._oss_upload_part(
+                        client,
+                        upload_url=upload_url,
+                        canon_resource=canon_resource,
+                        upload_id=upload_id,
+                        part_num=part_num,
+                        ak=ak,
+                        sk=sk,
+                        sts=sts,
+                        data=bytes(chunk_buf),
+                        checkpoint=checkpoint,
+                    )
+                    parts.append((part_num, etag))
+                if total_sent != size_bytes:
+                    return _guangya_receipt(
+                        status="failed",
+                        mode="failed",
+                        parent_id=pid,
+                        name=final_name,
+                        size_bytes=size_bytes,
+                        reason="source_size_mismatch",
+                        message="源文件实际大小与元数据不一致",
+                    )
+                await self._oss_complete_multipart(
+                    client,
+                    upload_url=upload_url,
+                    canon_resource=canon_resource,
+                    upload_id=upload_id,
+                    ak=ak,
+                    sk=sk,
+                    sts=sts,
+                    callback_headers=callback_headers,
+                    parts=parts,
+                    checkpoint=checkpoint,
+                )
+
+            raw_fid = await self._poll_task_file_id(client, api_headers, task_id, checkpoint)
+            return await self._confirm_uploaded_file(
+                client,
+                raw_fid=raw_fid,
+                parent_id=pid,
+                raw_parent=raw_parent,
+                upload_name=upload_name,
+                final_name=final_name,
+                size_bytes=size_bytes,
+                expected_md5=md5_hex,
+                expected_sha1=expected_sha1,
+                exclude_ids=exclude_ids,
+                mode="direct",
+                checkpoint=checkpoint,
+            )
+
+    async def move_file(self, *, target: dict, parent_id: str, download, challenge, checkpoint) -> dict[str, Any]:
+        receipt = await self.rapid_transfer_file(
+            target=target,
+            parent_id=parent_id,
+            challenge=challenge,
+            checkpoint=checkpoint,
+            conflict_policy="skip",
+            download=download,
+            allow_direct_fallback=True,
+        )
+        if receipt.get("status") == "failed":
+            raise AppError(receipt.get("message") or "光鸭文件迁移失败", 502, "ExternalServiceError")
+        return receipt
+
+
 class GuangyaPlugin:
     id = 'guangya'
     name = '光鸭网盘'
     kind = 'drive_adapter'
-    version = '1.1.1'
+    version = '1.1.7'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
@@ -2814,15 +4293,70 @@ class GuangyaPlugin:
         'drive_login',
         'link_recognition',
         'linked_share_read',
+        'share_update_watch',
         'owned_file_resource',
+        'peer_files',
+        'peer_move',
     )
     config_fields = ()
     login_apps = GUANGYA_LOGIN_APPS
+    supports_cloud_share_edit = True
+    login_devices = ()
+    cookie_hint = '粘贴完整 Cookie、access_token 或含 refresh_token 的凭据'
+    share_url_template = 'https://www.guangyapan.com/s/{share_code}'
+    share_code_query_param = 'code'
+    share_durations = (-1, 7, 1)
+    share_receive_code_pattern = r'^[A-Za-z0-9]{4}$'
     share_playback_account_mode_key = 'guangya.share.account.pc'
+    share_playback_account_mode_label = '光鸭分享直连（PC）'
     share_playback_current_mode_key = 'guangya.share.current.pc'
 
     def __init__(self, config=None):
         self.config = config or {}
+
+    @staticmethod
+    def encode_strm_locator(target):
+        if not isinstance(target, dict):
+            return None
+        kind = str(target.get('kind') or '').strip().lower()
+        try:
+            if kind == 'file':
+                parent = _strm_enc_field(str(target.get('parent_id') or '0'))
+                fid = _strm_enc_field(str(target.get('file_id') or ''))
+                return f'f:{parent}:{fid}'
+            if kind == 'share':
+                sc = _strm_enc_field(str(target.get('share_code') or ''))
+                rc = _strm_enc_field(str(target.get('receive_code') or ''), allow_empty=True)
+                parent = _strm_enc_field(str(target.get('parent_id') or '0'))
+                fid = _strm_enc_field(str(target.get('file_id') or ''))
+                return f's:{sc}:{rc}:{parent}:{fid}'
+        except ValueError:
+            return None
+        return None
+
+    @staticmethod
+    def decode_strm_locator(prefix, locator):
+        if prefix not in {'s', 'd'} or type(locator) is not str or not locator or len(locator) > 4096:
+            return None
+        parts = locator.split(':')
+        try:
+            if parts[0] == 'f' and len(parts) == 3:
+                return {
+                    'kind': 'file',
+                    'parent_id': _strm_dec_field(parts[1]),
+                    'file_id': _strm_dec_field(parts[2]),
+                }
+            if parts[0] == 's' and len(parts) == 5:
+                return {
+                    'kind': 'share',
+                    'share_code': _strm_dec_field(parts[1]),
+                    'receive_code': _strm_dec_field(parts[2], allow_empty=True),
+                    'parent_id': _strm_dec_field(parts[3]),
+                    'file_id': _strm_dec_field(parts[4]),
+                }
+        except ValueError:
+            return None
+        return None
 
     @staticmethod
     def recognize_share_link(url: str, access_codes: tuple[str, ...] = ()) -> RecognitionMatch | None:
@@ -2873,6 +4407,14 @@ class GuangyaPlugin:
         return GuangyaCompanionAdapter(cookie)
 
     @staticmethod
+    def peer_file_adapter(cookie):
+        return GuangyaPeerFileAdapter(cookie)
+
+    @staticmethod
+    def peer_move_adapter(cookie):
+        return GuangyaPeerMoveAdapter(cookie)
+
+    @staticmethod
     def transfer_capabilities():
         return ('file', 'directory', 'share')
 
@@ -2887,6 +4429,31 @@ class GuangyaPlugin:
     @staticmethod
     def parse_and_normalize_cookie(cookie):
         return parse_and_normalize_guangya_cookie(cookie)
+
+    @staticmethod
+    def playback_profile(raw_cookie, *, user_agent=None):
+        token = _extract_access_token(raw_cookie or '')
+        scoped = f'access_token={token}' if token else ''
+        return {
+            'cookie': scoped,
+            'full_cookie': scoped,
+            'user_agent': user_agent or DEFAULT_USER_AGENT,
+            'referer': 'https://www.guangyapan.com/',
+        }
+
+    @staticmethod
+    def needs_cookie_refresh(raw_cookie: str) -> bool:
+        parsed = _parse_guangya_credential(raw_cookie)
+        if not parsed['refresh_token']:
+            return False
+        exp = parsed['expires_at']
+        if exp is None:
+            return False
+        return int(time.time()) >= exp - 600
+
+    @staticmethod
+    async def refresh_cookie(raw_cookie: str, *, transport=None) -> str | None:
+        return await refresh_guangya_cookie(raw_cookie, transport=transport)
 
     async def verify_cookie(self, cookie, *, transport=None):
         norm_cookie, uid = parse_and_normalize_guangya_cookie(cookie)

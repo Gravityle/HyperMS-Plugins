@@ -6,13 +6,19 @@ import base64
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import formatdate
+import hashlib
 import io
+import json
+import mimetypes
 import re
+import secrets
 import time
 from typing import Any, Callable
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import uuid
+import xml.etree.ElementTree as ET
 
 import httpx
 from PIL import Image
@@ -914,6 +920,21 @@ def _extract_quark_total(body: dict[str, Any], data: dict[str, Any]) -> int | No
     return None
 
 
+def _extract_quark_has_more(body: dict[str, Any], data: dict[str, Any]) -> bool | None:
+    metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    for candidate in (
+        data.get("has_more"),
+        data.get("hasMore"),
+        data.get("has_next"),
+        data.get("hasNext"),
+        metadata.get("has_more"),
+        metadata.get("_has_more"),
+    ):
+        if isinstance(candidate, bool):
+            return candidate
+    return None
+
+
 def _raise_for_quark_response(resp: httpx.Response, *, default_msg: str = "夸克网盘接口请求失败") -> dict[str, Any]:
     if resp.status_code in (401, 403):
         raise AppError("夸克网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
@@ -990,6 +1011,7 @@ class QuarkReadAdapter(_ClientOwner):
 
         nodes: list[DriveNode] = []
         seen_fids: set[str] = set()
+        declared_total: int | None = None
         page = 1
         page_size = 50
 
@@ -1012,8 +1034,17 @@ class QuarkReadAdapter(_ClientOwner):
                     params,
                 )
                 data = body.get("data") or {}
-                items = data.get("list") or []
+                raw_items = data.get("list")
+                if raw_items is None:
+                    items = []
+                elif isinstance(raw_items, list):
+                    items = raw_items
+                else:
+                    raise AppError("夸克目录分页列表格式无效", 502, "ExternalServiceError")
                 total = _extract_quark_total(body, data)
+                if total is not None:
+                    declared_total = max(declared_total, total) if declared_total is not None else total
+                has_more = _extract_quark_has_more(body, data)
                 page_new = 0
 
                 for it in items:
@@ -1045,7 +1076,13 @@ class QuarkReadAdapter(_ClientOwner):
 
                 if items and page_new == 0:
                     raise AppError("夸克目录分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                if not items or len(items) < page_size or (total is not None and len(nodes) >= total):
+                if declared_total is not None and len(nodes) < declared_total and (not items or len(items) < page_size):
+                    raise AppError("夸克目录分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                if has_more is True and (not items or len(items) < page_size):
+                    raise AppError("夸克目录分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+                if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
+                    break
+                if has_more is False or not items or len(items) < page_size:
                     break
                 page += 1
             else:
@@ -1428,6 +1465,7 @@ class QuarkShareReader(_ClientOwner):
 
         async with self as owner:
             assert owner._client is not None
+            declared_total: int | None = None
             stoken, from_cache = await self._get_stoken_with_origin(owner._client, pwd_id, passcode)
             for _ in range(QUARK_MAX_PAGES):
                 body, stoken, from_cache = await self._fetch_share_detail(
@@ -1441,8 +1479,17 @@ class QuarkShareReader(_ClientOwner):
                     page_size=page_size,
                 )
                 data = body.get("data") or {}
-                items = data.get("list") or []
+                raw_items = data.get("list")
+                if raw_items is None:
+                    items = []
+                elif isinstance(raw_items, list):
+                    items = raw_items
+                else:
+                    raise AppError("夸克分享分页列表格式无效", 502, "ExternalServiceError")
                 total = _extract_quark_total(body, data)
+                if total is not None:
+                    declared_total = max(declared_total, total) if declared_total is not None else total
+                has_more = _extract_quark_has_more(body, data)
                 page_new = 0
 
                 for it in items:
@@ -1480,7 +1527,15 @@ class QuarkShareReader(_ClientOwner):
 
                 if items and page_new == 0:
                     raise AppError("夸克分享分页返回重复数据，已中止读取", 502, "ExternalServiceError")
-                if not items or len(items) < page_size or (total is not None and len(nodes) >= total):
+                if page == 1 and not items and declared_total is not None and declared_total > 0 and has_more is not True:
+                    break
+                if declared_total is not None and len(nodes) < declared_total and (not items or len(items) < page_size):
+                    raise AppError("夸克分享分页结果不完整，未达到声明总数", 502, "ExternalServiceError")
+                if has_more is True and (not items or len(items) < page_size):
+                    raise AppError("夸克分享分页声明仍有后续数据但返回空页或短页", 502, "ExternalServiceError")
+                if declared_total is not None and len(nodes) >= declared_total and has_more is not True:
+                    break
+                if has_more is False or not items or len(items) < page_size:
                     break
                 page += 1
             else:
@@ -1653,6 +1708,35 @@ class QuarkTransferAdapter(_ClientOwner):
 class QuarkFileResourceAdapter(QuarkReadAdapter):
     """Adapter for obtaining direct playback/download URLs for owned files."""
 
+    def _merge_set_cookies(self, set_cookie_headers: list[str]) -> None:
+        if not set_cookie_headers:
+            return
+        jar: dict[str, str] = {}
+        order: list[str] = []
+        for part in self._cookie.split(";"):
+            seg = part.strip()
+            if "=" not in seg:
+                continue
+            k, v = seg.split("=", 1)
+            k = k.strip()
+            if k not in jar:
+                order.append(k)
+            jar[k] = v.strip()
+        changed = False
+        for raw_sc in set_cookie_headers:
+            pair = raw_sc.split(";", 1)[0].strip()
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v and jar.get(k) != v:
+                if k not in jar:
+                    order.append(k)
+                jar[k] = v
+                changed = True
+        if changed:
+            self._cookie = "; ".join(f"{k}={jar[k]}" for k in order if jar.get(k) is not None)
+
     async def resolve(
         self,
         *,
@@ -1675,6 +1759,7 @@ class QuarkFileResourceAdapter(QuarkReadAdapter):
             )
             if resp.status_code >= 400:
                 raise AppError(f"夸克直链获取失败 ({resp.status_code})", 502, "ExternalServiceError")
+            self._merge_set_cookies(resp.headers.get_list("set-cookie"))
             body = resp.json()
             code = body.get("code") or body.get("status")
             if code not in (0, 200, None):
@@ -2029,6 +2114,63 @@ class QuarkCloudShareAdapter(_ClientOwner):
             "limit": limit,
         }
 
+    async def _fetch_share_link_with_client(
+        self,
+        client: httpx.AsyncClient,
+        share_id: str,
+        *,
+        checked_code: str | None,
+        title: str,
+    ) -> dict[str, Any]:
+        pwd_resp = await client.post(
+            QUARK_SHARE_PASSWORD_ENDPOINT,
+            params={"pr": "ucpro", "fr": "pc"},
+            json={"share_id": share_id},
+            headers=_quark_share_headers(self._cookie),
+        )
+        pwd_body = _check_quark_share_response(pwd_resp, "获取夸克分享链接失败")
+        pdata = pwd_body.get("data") if isinstance(pwd_body.get("data"), dict) else {}
+        pwd_id = str(pdata.get("pwd_id") or "").strip()
+        share_url = str(pdata.get("share_url") or "").strip()
+        if not share_url and pwd_id:
+            share_url = f"https://pan.quark.cn/s/{pwd_id}"
+        if not share_url:
+            raise AppError("获取夸克分享链接失败", 502, "ExternalServiceError")
+        passcode = str(pdata.get("passcode") or checked_code or "").strip()
+        return {
+            "share_code": pwd_id or share_id,
+            "share_id": share_id,
+            "share_url": share_url,
+            "receive_code": passcode,
+            "share_title": _clean_text(str(pdata.get("title") or title)) or title,
+        }
+
+    async def get_share_link(
+        self,
+        share_id: str,
+        *,
+        receive_code: str | None = None,
+        title: str = "夸克分享",
+    ) -> dict[str, Any]:
+        sid = share_id.strip() if isinstance(share_id, str) else ""
+        if not sid or len(sid) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in sid):
+            raise AppError("夸克分享标识无效", 400, "ValidationError")
+        checked_code = _validate_quark_receive_code(receive_code)
+        cleaned_title = _clean_text(str(title or "夸克分享")) or "夸克分享"
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS), self as owner:
+                assert owner._client is not None
+                return await self._fetch_share_link_with_client(
+                    owner._client,
+                    sid,
+                    checked_code=checked_code,
+                    title=cleaned_title,
+                )
+        except AppError:
+            raise
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            raise AppError("获取夸克分享链接失败，请稍后重试", 502, "ExternalServiceError") from None
+
     async def create_share(
         self,
         *,
@@ -2055,65 +2197,57 @@ class QuarkCloudShareAdapter(_ClientOwner):
             payload["passcode"] = checked_code
 
         try:
-            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS), self as owner:
+            async with self as owner:
                 assert owner._client is not None
                 headers = _quark_share_headers(self._cookie)
-                resp = await owner._client.post(
-                    QUARK_SHARE_CREATE_ENDPOINT,
-                    params={"pr": "ucpro", "fr": "pc"},
-                    json=payload,
-                    headers=headers,
-                )
-                body = _check_quark_share_response(resp, "创建夸克云端分享失败，请稍后重试")
-                data = body.get("data") if isinstance(body.get("data"), dict) else {}
-                share_id = str(data.get("share_id") or "").strip()
-                task_id = str(data.get("task_id") or "").strip()
+                async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+                    resp = await owner._client.post(
+                        QUARK_SHARE_CREATE_ENDPOINT,
+                        params={"pr": "ucpro", "fr": "pc"},
+                        json=payload,
+                        headers=headers,
+                    )
+                    body = _check_quark_share_response(resp, "创建夸克云端分享失败，请稍后重试")
+                    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+                    share_id = str(data.get("share_id") or "").strip()
+                    task_id = str(data.get("task_id") or "").strip()
 
-                if not share_id and task_id:
-                    for retry_index in range(15):
-                        task_resp = await owner._client.get(
-                            QUARK_SHARE_TASK_ENDPOINT,
-                            params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": retry_index},
-                            headers=headers,
-                        )
-                        task_body = _check_quark_share_response(task_resp, "查询夸克分享任务失败")
-                        tdata = task_body.get("data") if isinstance(task_body.get("data"), dict) else {}
-                        if tdata.get("share_id"):
-                            share_id = str(tdata["share_id"]).strip()
-                            break
-                        if int(tdata.get("status") or 0) == 2:
-                            share_id = str(tdata.get("share_id") or "").strip()
-                            break
-                        await asyncio.sleep(0.4)
+                    if not share_id and task_id:
+                        for retry_index in range(15):
+                            task_resp = await owner._client.get(
+                                QUARK_SHARE_TASK_ENDPOINT,
+                                params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": retry_index},
+                                headers=headers,
+                            )
+                            task_body = _check_quark_share_response(task_resp, "查询夸克分享任务失败")
+                            tdata = task_body.get("data") if isinstance(task_body.get("data"), dict) else {}
+                            if tdata.get("share_id"):
+                                share_id = str(tdata["share_id"]).strip()
+                                break
+                            if int(tdata.get("status") or 0) == 2:
+                                share_id = str(tdata.get("share_id") or "").strip()
+                                break
+                            await asyncio.sleep(0.4)
 
                 if not share_id:
                     raise AppError("夸克分享创建未返回分享标识", 502, "ExternalServiceError")
 
-                pwd_resp = await owner._client.post(
-                    QUARK_SHARE_PASSWORD_ENDPOINT,
-                    params={"pr": "ucpro", "fr": "pc"},
-                    json={"share_id": share_id},
-                    headers=headers,
-                )
-                pwd_body = _check_quark_share_response(pwd_resp, "获取夸克分享链接失败")
-                pdata = pwd_body.get("data") if isinstance(pwd_body.get("data"), dict) else {}
+                try:
+                    async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+                        return await self._fetch_share_link_with_client(
+                            owner._client,
+                            share_id,
+                            checked_code=checked_code,
+                            title=title,
+                        )
+                except Exception:
+                    err = AppError("夸克分享已创建，但获取分享链接失败", 502, "ExternalServiceError")
+                    err.created_share_id = share_id
+                    raise err from None
         except AppError:
             raise
         except (httpx.HTTPError, ValueError, TimeoutError):
             raise AppError("创建夸克云端分享失败，请稍后重试", 502, "ExternalServiceError") from None
-
-        pwd_id = str(pdata.get("pwd_id") or "").strip()
-        share_url = str(pdata.get("share_url") or "").strip()
-        if not share_url and pwd_id:
-            share_url = f"https://pan.quark.cn/s/{pwd_id}"
-        passcode = str(pdata.get("passcode") or checked_code or "").strip()
-        return {
-            "share_code": pwd_id or share_id,
-            "share_id": share_id,
-            "share_url": share_url,
-            "receive_code": passcode,
-            "share_title": _clean_text(str(pdata.get("title") or title)) or title,
-        }
 
     async def update_share(
         self,
@@ -2189,11 +2323,1183 @@ class QuarkCompanionAdapter(QuarkFileResourceAdapter):
         return await self._download(resource,maximum)
 
 
+_STRM_PLAIN_FIELD_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_STRM_B64_FIELD_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
+def _strm_enc_field(value: object, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError('Invalid STRM field')
+    if value == '':
+        if allow_empty:
+            return ''
+        raise ValueError('Empty STRM field')
+    if len(value) > 1024:
+        raise ValueError('STRM field too long')
+    if _STRM_PLAIN_FIELD_RE.fullmatch(value) is not None:
+        return value
+    encoded = base64.urlsafe_b64encode(value.encode('utf-8')).decode('ascii').rstrip('=')
+    return '~' + encoded
+
+
+def _strm_dec_field(encoded: str, *, allow_empty: bool = False) -> str:
+    if type(encoded) is not str:
+        raise ValueError('Invalid STRM field')
+    if encoded == '':
+        if allow_empty:
+            return ''
+        raise ValueError('Empty STRM field')
+    if encoded.startswith('~'):
+        b64 = encoded[1:]
+        if not b64 or _STRM_B64_FIELD_RE.fullmatch(b64) is None:
+            raise ValueError('Invalid encoded STRM field')
+        raw_bytes = base64.urlsafe_b64decode(b64 + '=' * (-len(b64) % 4))
+        if base64.urlsafe_b64encode(raw_bytes).decode('ascii').rstrip('=') != b64:
+            raise ValueError('Non-canonical STRM field')
+        decoded = raw_bytes.decode('utf-8')
+        if not decoded or len(decoded) > 1024:
+            raise ValueError('Invalid decoded STRM field')
+        return decoded
+    if len(encoded) > 1024 or _STRM_PLAIN_FIELD_RE.fullmatch(encoded) is None:
+        raise ValueError('Invalid plain STRM field')
+    return encoded
+
+
+# ---------------------------------------------------------------------------
+# Quark peer file & peer move adapters (in-memory rapid/streaming upload)
+# ---------------------------------------------------------------------------
+
+_QUARK_DIRECT_MEM_LIMIT = 64 * 1024 * 1024
+_QUARK_DEFAULT_PART_SIZE = 4 * 1024 * 1024
+_QUARK_MAX_CHALLENGE_BYTES = 8 * 1024 * 1024
+_QUARK_OSS_USER_AGENT = "aliyun-sdk-js/6.6.1 ..."
+_QUARK_TRUSTED_UPLOAD_SUFFIXES = (".aliyuncs.com", ".quark.cn")
+_QUARK_MAX_OSS_PARTS = 10_000
+
+
+def _quark_json_headers(cookie: str, user_agent: str = QUARK_PC_USER_AGENT) -> dict[str, str]:
+    return {
+        "Cookie": cookie,
+        "User-Agent": user_agent,
+        "Referer": "https://pan.quark.cn/",
+        "Origin": "https://pan.quark.cn",
+        "Accept": "application/json",
+        "Content-Type": "application/json;charset=UTF-8",
+    }
+
+
+def _quark_node_dict(file_id: str, parent_id: str, name: str, is_dir: bool, size_bytes: int) -> dict[str, Any]:
+    return {
+        "file_id": str(file_id),
+        "parent_id": str(parent_id),
+        "name": str(name),
+        "is_dir": bool(is_dir),
+        "size_bytes": max(0, int(size_bytes or 0)),
+        "sha1": "",
+        "pickcode": "",
+    }
+
+
+def _quark_parse_range(byte_range: object) -> tuple[int, int]:
+    if not isinstance(byte_range, str):
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    match = re.fullmatch(r"(\d{1,20})-(\d{1,20})", byte_range.strip())
+    if not match:
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    start, end = int(match.group(1)), int(match.group(2))
+    if not 0 <= start <= end or end - start >= _QUARK_MAX_CHALLENGE_BYTES:
+        raise AppError("不支持的文件校验范围", 400, "ValidationError")
+    return start, end
+
+
+def _quark_validate_source_url(url: object) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise AppError("源文件地址无效", 502, "ExternalServiceError")
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise AppError("源文件地址无效", 502, "ExternalServiceError")
+    return url.strip()
+
+
+def _quark_build_oss_upload_url(upload_url: str, bucket: str, obj_key: str) -> tuple[str, str]:
+    raw_url = (upload_url or "").strip()
+    if not raw_url:
+        raise AppError("夸克上传地址缺失", 502, "ExternalServiceError")
+    if "://" not in raw_url:
+        raw_url = "https://" + raw_url
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise AppError("夸克上传地址无效", 502, "ExternalServiceError")
+    if bucket and not host.startswith(f"{bucket.lower()}."):
+        full_host = f"{bucket}.{host}"
+    else:
+        full_host = host
+    if not full_host.lower().endswith(_QUARK_TRUSTED_UPLOAD_SUFFIXES):
+        raise AppError("夸克上传域名不受信任", 502, "ExternalServiceError")
+    clean_key = (obj_key or "").lstrip("/")
+    if not clean_key or "\\" in clean_key or any(ord(c) < 32 for c in clean_key):
+        raise AppError("夸克上传对象路径无效", 502, "ExternalServiceError")
+    if any(seg == ".." for seg in clean_key.split("/")):
+        raise AppError("夸克上传对象路径无效", 502, "ExternalServiceError")
+    return f"https://{full_host}/{clean_key}", full_host
+
+
+def _quark_encode_callback(callback: Any) -> str:
+    if isinstance(callback, dict) and callback:
+        return base64.b64encode(json.dumps(callback, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    if isinstance(callback, str):
+        stripped = callback.strip()
+        if not stripped:
+            return ""
+        if stripped.startswith("{"):
+            return base64.b64encode(stripped.encode("utf-8")).decode("ascii")
+        return stripped
+    return ""
+
+
+def _quark_complete_multipart_xml(parts: list[tuple[int, str]]) -> bytes:
+    root = ET.Element("CompleteMultipartUpload")
+    for part_num, etag in parts:
+        part_el = ET.SubElement(root, "Part")
+        ET.SubElement(part_el, "PartNumber").text = str(part_num)
+        clean_etag = etag.strip().strip('"')
+        ET.SubElement(part_el, "ETag").text = f'"{clean_etag}"'
+    return ET.tostring(root, encoding="utf-8", xml_declaration=False)
+
+
+def _quark_next_conflict_name(name: str, existing: dict[str, Any]) -> str:
+    if name not in existing:
+        return name
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    counter = 1
+    while True:
+        candidate = f"{stem} ({counter}){ext}"
+        if candidate not in existing:
+            return candidate
+        counter += 1
+
+
+def _quark_temp_overwrite_name(name: str, existing: dict[str, Any]) -> str:
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    while True:
+        tag = f".hms-{secrets.token_hex(4)}"
+        if len(tag) + len(ext) < 240:
+            candidate = f"{stem[:240 - len(tag) - len(ext)]}{tag}{ext}"
+        else:
+            candidate = f"hms-tmp-{secrets.token_hex(8)}"
+        if candidate != name and candidate not in existing:
+            return candidate
+
+
+def _quark_backup_overwrite_name(
+    name: str,
+    existing: dict[str, Any],
+    *,
+    exclude: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    reserved = {name, *exclude}
+    while True:
+        tag = f".hms-bak-{uuid.uuid4().hex[:8]}"
+        if len(tag) + len(ext) < 240:
+            candidate = f"{stem[:240 - len(tag) - len(ext)]}{tag}{ext}"
+        else:
+            candidate = f"hms-bak-{uuid.uuid4().hex[:16]}"
+        if candidate not in reserved and candidate not in existing:
+            return candidate
+
+
+def _quark_receipt(
+    *,
+    status: str,
+    mode: str,
+    parent_id: str,
+    name: str,
+    size_bytes: int,
+    file_id: str = "",
+    sha1: str = "",
+    reason: str = "",
+    message: str = "",
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "mode": mode,
+        "reason": reason,
+        "message": message,
+        "file_id": file_id,
+        "parent_id": parent_id,
+        "name": name,
+        "size_bytes": size_bytes,
+        "sha1": sha1.upper() if sha1 else "",
+        "pickcode": "",
+    }
+
+
+def _quark_safe_json(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        parsed = resp.json()
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+class QuarkPeerFileAdapter(QuarkFileResourceAdapter):
+    """Peer file reader adapter exposing stat/list/resolve/challenge for Quark."""
+
+    async def stat_file(self, *, file_id: str, checkpoint) -> dict[str, Any]:
+        checkpoint()
+        fid_str = str(file_id or "")
+        if fid_str == "0":
+            return _quark_node_dict("0", "", "根目录", True, 0)
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", fid_str):
+            raise AppError("夸克文件标识无效", 400, "ValidationError")
+        raw_fid = self._mapper.from_numeric_id(fid_str)
+        async with self as owner:
+            assert owner._client is not None
+            resp = await owner._client.get(
+                "https://drive-pc.quark.cn/1/clouddrive/file/info",
+                params={"pr": "ucpro", "fr": "pc", "fid": raw_fid},
+                headers=_quark_json_headers(self._cookie),
+            )
+            checkpoint()
+            body = _raise_for_quark_response(resp, default_msg="获取夸克文件信息失败")
+            info = body.get("data")
+            if not isinstance(info, dict) or not (info.get("file_name") or info.get("fid")):
+                raise AppError("夸克文件或目录不存在", 404, "NotFoundError")
+            actual_raw = str(info.get("fid") or raw_fid)
+            num_fid = self._mapper.to_numeric_id(actual_raw)
+            raw_pdir = str(info.get("pdir_fid") or "0")
+            parent_num_id = self._mapper.to_numeric_id(raw_pdir) if raw_pdir and raw_pdir != "0" else "0"
+            name = _clean_text(info.get("file_name") or "未命名") or "未命名"
+            is_dir = bool(info.get("file_type") == 0 or info.get("dir") is True)
+            size_bytes = 0 if is_dir else int(info.get("size") or 0)
+            parent_meta = self._mapper.get_meta(parent_num_id)
+            parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+            item_path = f"{parent_path.rstrip('/')}/{name}"
+            self._mapper.set_meta(num_fid, name=name, path=item_path, parent_id=parent_num_id)
+            return _quark_node_dict(num_fid, parent_num_id, name, is_dir, size_bytes)
+
+    async def list_children(self, *, parent_id: str, checkpoint) -> list[dict[str, Any]]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        rows = await self.browse(pid)
+        checkpoint()
+        return [
+            _quark_node_dict(
+                str(row["file_id"]),
+                str(row.get("parent_id") or pid),
+                str(row["name"]),
+                bool(row.get("is_dir")),
+                int(row.get("size_bytes") or 0),
+            )
+            for row in rows
+        ]
+
+    async def resolve(self, *, node: dict, user_agent: str, checkpoint) -> dict[str, Any]:
+        checkpoint()
+        file_id = str((node or {}).get("file_id") or "")
+        parent_id = str((node or {}).get("parent_id") or "0")
+        if not file_id:
+            raise AppError("夸克文件标识无效", 400, "ValidationError")
+        resource = await super().resolve(parent_id=parent_id, file_id=file_id, user_agent=QUARK_PC_USER_AGENT)
+        checkpoint()
+        return {
+            "file_id": str(resource.file_id),
+            "parent_id": str(resource.parent_id),
+            "name": str(resource.name or (node or {}).get("name") or "file"),
+            "size_bytes": int(resource.size_bytes or (node or {}).get("size_bytes") or 0),
+            "url": resource.url,
+            "headers": {
+                "Cookie": self._cookie,
+                "Referer": "https://pan.quark.cn/",
+                "User-Agent": QUARK_PC_USER_AGENT,
+            },
+            "expires_at": resource.expires_at,
+            "drive_type": "quark",
+        }
+
+    async def challenge(self, *, node: dict, challenge: dict, user_agent: str, checkpoint) -> str:
+        if not isinstance(challenge, dict) or challenge.get("algorithm") != "sha1":
+            raise AppError("不支持此文件校验方式", 400, "ValidationError")
+        start, end = _quark_parse_range(challenge.get("range", ""))
+        byte_range = f"{start}-{end}"
+        expected_len = end - start + 1
+        resource = await self.resolve(node=node, user_agent=user_agent, checkpoint=checkpoint)
+        src_url = _quark_validate_source_url(resource.get("url"))
+        checkpoint()
+        headers = {**dict(resource.get("headers") or {}), "Range": f"bytes={byte_range}"}
+        async with self as owner:
+            assert owner._client is not None
+            async with owner._client.stream("GET", src_url, headers=headers, follow_redirects=False) as response:
+                content_range = response.headers.get("content-range", "").split("/")[0].strip().lower()
+                if response.status_code != 206 or content_range != f"bytes {byte_range}":
+                    raise AppError("源文件分片校验读取失败", 502, "ExternalServiceError")
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    checkpoint()
+                    content.extend(chunk)
+                    if len(content) > _QUARK_MAX_CHALLENGE_BYTES:
+                        raise AppError("源文件分片校验大小超出限制", 502, "ExternalServiceError")
+        if len(content) != expected_len:
+            raise AppError("源文件分片校验长度不匹配", 502, "ExternalServiceError")
+        checkpoint()
+        return hashlib.sha1(content).hexdigest().upper()
+
+
+class QuarkPeerMoveAdapter(QuarkReadAdapter):
+    """Peer move adapter uploading into Quark via instant hash check and in-memory OSS multipart."""
+
+    async def _create_folder(self, client: httpx.AsyncClient, raw_parent: str, name: str, parent_num_id: str, checkpoint) -> str:
+        resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/file?pr=ucpro&fr=pc",
+            json={"pdir_fid": raw_parent, "file_name": name, "dir_path": "", "dir_init_lock": False},
+            headers=_quark_json_headers(self._cookie),
+        )
+        checkpoint()
+        body = _raise_for_quark_response(resp, default_msg="创建夸克目录失败")
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        raw_fid = str(data.get("fid") or "")
+        if not raw_fid:
+            raise AppError("创建夸克目录未返回标识", 502, "ExternalServiceError")
+        num_fid = self._mapper.to_numeric_id(raw_fid)
+        parent_meta = self._mapper.get_meta(parent_num_id)
+        parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+        item_path = f"{parent_path.rstrip('/')}/{name}"
+        self._path_cache[num_fid] = item_path
+        self._mapper.set_meta(num_fid, name=name, path=item_path, parent_id=parent_num_id)
+        return num_fid
+
+    async def _delete_files(self, client: httpx.AsyncClient, raw_fids: list[str]) -> None:
+        resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/file/delete?pr=ucpro&fr=pc",
+            json={"action_type": 2, "filelist": raw_fids, "exclude_fids": []},
+            headers=_quark_json_headers(self._cookie),
+        )
+        _raise_for_quark_response(resp, default_msg="删除夸克文件失败")
+
+    async def _rename_file(self, client: httpx.AsyncClient, raw_fid: str, new_name: str) -> None:
+        resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/file/rename?pr=ucpro&fr=pc",
+            json={"fid": raw_fid, "file_name": new_name},
+            headers=_quark_json_headers(self._cookie),
+        )
+        _raise_for_quark_response(resp, default_msg="重命名夸克文件失败")
+
+    async def _upload_auth(self, client: httpx.AsyncClient, task_id: str, auth_info: str, auth_meta: str) -> str:
+        resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/file/upload/auth?pr=ucpro&fr=pc",
+            json={"task_id": task_id, "auth_info": auth_info, "auth_meta": auth_meta},
+            headers=_quark_json_headers(self._cookie),
+        )
+        body = _raise_for_quark_response(resp, default_msg="获取夸克上传签名失败")
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        auth_key = str(data.get("auth_key") or "")
+        if not auth_key:
+            raise AppError("获取夸克上传签名失败", 502, "ExternalServiceError")
+        return auth_key
+
+    async def _upload_part(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        task_id: str,
+        auth_info: str,
+        bucket: str,
+        obj_key: str,
+        upload_id: str,
+        upload_base_url: str,
+        part_num: int,
+        data: bytes,
+        checkpoint,
+    ) -> str:
+        date_str = formatdate(usegmt=True)
+        auth_meta = (
+            f"PUT\n\napplication/octet-stream\n{date_str}\n"
+            f"x-oss-date:{date_str}\n"
+            f"x-oss-user-agent:{_QUARK_OSS_USER_AGENT}\n"
+            f"/{bucket}/{obj_key}?partNumber={part_num}&uploadId={upload_id}"
+        )
+        auth_key = await self._upload_auth(client, task_id, auth_info, auth_meta)
+        part_url = f"{upload_base_url}?partNumber={part_num}&uploadId={upload_id}"
+        resp = await client.put(
+            part_url,
+            content=data,
+            headers={
+                "Authorization": auth_key,
+                "Content-Type": "application/octet-stream",
+                "x-oss-date": date_str,
+                "x-oss-user-agent": _QUARK_OSS_USER_AGENT,
+                "Referer": "https://pan.quark.cn/",
+            },
+            follow_redirects=False,
+        )
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"夸克分片上传失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        etag = resp.headers.get("etag") or resp.headers.get("ETag") or ""
+        if not etag:
+            raise AppError("夸克分片上传未返回 ETag", 502, "ExternalServiceError")
+        checkpoint()
+        return etag
+
+    async def _complete_multipart(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        task_id: str,
+        auth_info: str,
+        bucket: str,
+        obj_key: str,
+        upload_id: str,
+        upload_base_url: str,
+        callback: Any,
+        parts: list[tuple[int, str]],
+        checkpoint,
+    ) -> None:
+        xml_bytes = _quark_complete_multipart_xml(parts)
+        content_md5 = base64.b64encode(hashlib.md5(xml_bytes).digest()).decode("ascii")
+        date_str = formatdate(usegmt=True)
+        oss_headers: dict[str, str] = {
+            "x-oss-date": date_str,
+            "x-oss-user-agent": _QUARK_OSS_USER_AGENT,
+        }
+        callback_b64 = _quark_encode_callback(callback)
+        if callback_b64:
+            oss_headers["x-oss-callback"] = callback_b64
+        canon_headers = "\n".join(f"{k}:{oss_headers[k]}" for k in sorted(oss_headers))
+        auth_meta = (
+            f"POST\n{content_md5}\napplication/xml\n{date_str}\n"
+            f"{canon_headers}\n"
+            f"/{bucket}/{obj_key}?uploadId={upload_id}"
+        )
+        auth_key = await self._upload_auth(client, task_id, auth_info, auth_meta)
+        post_headers = {
+            "Authorization": auth_key,
+            "Content-Type": "application/xml",
+            "Content-MD5": content_md5,
+            **oss_headers,
+            "Referer": "https://pan.quark.cn/",
+        }
+        resp = await client.post(
+            f"{upload_base_url}?uploadId={upload_id}",
+            content=xml_bytes,
+            headers=post_headers,
+            follow_redirects=False,
+        )
+        if not 200 <= resp.status_code < 300:
+            raise AppError(f"夸克分片合并失败（HTTP {resp.status_code}）", 502, "ExternalServiceError")
+        checkpoint()
+
+    async def _stat_file_with_client(
+        self,
+        client: httpx.AsyncClient,
+        raw_fid: str,
+        checkpoint,
+    ) -> dict[str, Any]:
+        resp = await client.get(
+            "https://drive-pc.quark.cn/1/clouddrive/file/info",
+            params={"pr": "ucpro", "fr": "pc", "fid": raw_fid},
+            headers=_quark_json_headers(self._cookie),
+        )
+        checkpoint()
+        body = _raise_for_quark_response(resp, default_msg="获取夸克文件信息失败")
+        info = body.get("data")
+        if not isinstance(info, dict) or not (info.get("file_name") or info.get("fid")):
+            raise AppError("夸克文件或目录不存在", 404, "NotFoundError")
+        actual_raw = str(info.get("fid") or raw_fid)
+        num_fid = self._mapper.to_numeric_id(actual_raw)
+        raw_pdir = str(info.get("pdir_fid") or "0")
+        parent_num_id = self._mapper.to_numeric_id(raw_pdir) if raw_pdir and raw_pdir != "0" else "0"
+        name = _clean_text(info.get("file_name") or "未命名") or "未命名"
+        is_dir = bool(info.get("file_type") == 0 or info.get("dir") is True)
+        raw_size = info.get("size")
+        if is_dir:
+            size_bytes = 0
+        elif isinstance(raw_size, bool):
+            size_bytes = -1
+        elif type(raw_size) is int and raw_size >= 0:
+            size_bytes = raw_size
+        elif isinstance(raw_size, str) and raw_size.isdigit():
+            size_bytes = int(raw_size)
+        else:
+            size_bytes = -1
+        node = _quark_node_dict(num_fid, parent_num_id, name, is_dir, max(0, size_bytes))
+        if size_bytes < 0:
+            node["size_bytes"] = -1
+        sha1_val = str(info.get("sha1") or info.get("sha") or "").upper()
+        if sha1_val:
+            node["sha1"] = sha1_val
+        parent_meta = self._mapper.get_meta(parent_num_id)
+        parent_path = parent_meta["path"] if parent_meta and parent_meta.get("path") else "/"
+        item_path = f"{parent_path.rstrip('/')}/{name}"
+        self._mapper.set_meta(num_fid, name=name, path=item_path, parent_id=parent_num_id)
+        return node
+
+    async def stat_file(self, *, file_id: str, checkpoint) -> dict[str, Any]:
+        checkpoint()
+        fid_str = str(file_id or "")
+        if fid_str == "0":
+            return _quark_node_dict("0", "", "根目录", True, 0)
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", fid_str):
+            raise AppError("夸克文件标识无效", 400, "ValidationError")
+        raw_fid = self._mapper.from_numeric_id(fid_str)
+        if self._client is not None:
+            return await self._stat_file_with_client(self._client, raw_fid, checkpoint)
+        async with _ClientOwner(None, transport=self._transport) as owner:
+            assert owner._client is not None
+            return await self._stat_file_with_client(owner._client, raw_fid, checkpoint)
+
+    async def _verify_uploaded_file(
+        self,
+        *,
+        file_id: str,
+        parent_id: str,
+        expected_name: str,
+        expected_size: int,
+        expected_sha1: str,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        checkpoint,
+    ) -> dict[str, Any] | None:
+        if not file_id or file_id in exclude_ids:
+            return None
+        try:
+            info = await self.stat_file(file_id=file_id, checkpoint=checkpoint)
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TaskCancelled":
+                raise
+            return None
+        if not isinstance(info, dict) or info.get("is_dir"):
+            return None
+        actual_id = str(info.get("file_id") or "")
+        if not actual_id or actual_id != file_id or actual_id in exclude_ids:
+            return None
+        if str(info.get("parent_id") or "") != parent_id:
+            return None
+        if str(info.get("name") or "") != expected_name:
+            return None
+        actual_size = info.get("size_bytes")
+        if expected_size > 0 and (type(actual_size) is not int or actual_size != expected_size):
+            return None
+        actual_sha1 = str(info.get("sha1") or "").upper()
+        if expected_sha1 and actual_sha1 and actual_sha1 != expected_sha1.upper():
+            return None
+        return info
+
+    async def _find_file_id_by_name(
+        self,
+        parent_id: str,
+        target_name: str,
+        *,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        expected_size: int = 0,
+    ) -> str:
+        try:
+            rows = await self.browse(parent_id)
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TaskCancelled":
+                raise
+            return ""
+        for row in rows:
+            if row.get("is_dir") or row.get("name") != target_name:
+                continue
+            fid = str(row.get("file_id") or "")
+            if not fid or fid in exclude_ids:
+                continue
+            if expected_size > 0:
+                raw_size = row.get("size_bytes")
+                if type(raw_size) is not int or raw_size != expected_size:
+                    continue
+            return fid
+        return ""
+
+    async def _finalize_overwrite(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        parent_id: str,
+        upload_name: str,
+        final_name: str,
+        new_fid: str,
+        overwrite_existing: dict[str, Any] | None,
+        checkpoint,
+        expected_size: int = 0,
+        expected_sha1: str = "",
+        existing_files: dict[str, Any] | None = None,
+    ) -> str:
+        if overwrite_existing is None:
+            return new_fid
+        old_num_id = str(overwrite_existing.get("file_id") or "")
+        exclude_ids = {old_num_id} if old_num_id else frozenset()
+        resolved_fid = new_fid or await self._find_file_id_by_name(
+            parent_id,
+            upload_name,
+            exclude_ids=exclude_ids,
+            expected_size=expected_size,
+        )
+        if not resolved_fid or not old_num_id or resolved_fid == old_num_id:
+            return ""
+        verified = await self._verify_uploaded_file(
+            file_id=resolved_fid,
+            parent_id=parent_id,
+            expected_name=upload_name,
+            expected_size=expected_size,
+            expected_sha1=expected_sha1,
+            exclude_ids=exclude_ids,
+            checkpoint=checkpoint,
+        )
+        if verified is None:
+            return ""
+        backup_name = _quark_backup_overwrite_name(
+            final_name,
+            existing_files if isinstance(existing_files, dict) else {},
+            exclude={upload_name},
+        )
+        raw_old = self._mapper.from_numeric_id(old_num_id)
+        raw_new = self._mapper.from_numeric_id(resolved_fid)
+        checkpoint()
+        await self._rename_file(client, raw_old, backup_name)
+        checkpoint()
+        try:
+            await self._rename_file(client, raw_new, final_name)
+        except Exception:
+            try:
+                await self._rename_file(client, raw_old, final_name)
+            except Exception:
+                pass
+            raise
+        checkpoint()
+        after = await self._verify_uploaded_file(
+            file_id=resolved_fid,
+            parent_id=parent_id,
+            expected_name=final_name,
+            expected_size=expected_size,
+            expected_sha1=expected_sha1,
+            exclude_ids=exclude_ids,
+            checkpoint=checkpoint,
+        )
+        if after is None:
+            try:
+                await self._rename_file(client, raw_new, upload_name)
+            except Exception:
+                pass
+            try:
+                await self._rename_file(client, raw_old, final_name)
+            except Exception:
+                pass
+            return ""
+        checkpoint()
+        try:
+            await self._delete_files(client, [raw_old])
+        except Exception as exc:
+            if getattr(exc, "error_type", "") == "TaskCancelled":
+                raise
+        return resolved_fid
+
+    async def _confirm_and_finalize(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        parent_id: str,
+        upload_name: str,
+        final_name: str,
+        raw_new_fid: str,
+        expected_size: int,
+        expected_sha1: str,
+        overwrite_existing: dict[str, Any] | None,
+        existing_files: dict[str, Any] | None,
+        checkpoint,
+        mode: str,
+        receipt_sha1: str = "",
+    ) -> dict[str, Any]:
+        old_num_id = str(overwrite_existing.get("file_id") or "") if overwrite_existing is not None else ""
+        exclude_ids = {old_num_id} if old_num_id else frozenset()
+        new_fid = self._mapper.to_numeric_id(raw_new_fid) if raw_new_fid else ""
+        if not new_fid:
+            new_fid = await self._find_file_id_by_name(
+                parent_id,
+                upload_name,
+                exclude_ids=exclude_ids,
+                expected_size=expected_size,
+            )
+        if not new_fid or (old_num_id and new_fid == old_num_id):
+            return _quark_receipt(
+                status="failed",
+                mode="failed",
+                parent_id=parent_id,
+                name=final_name,
+                size_bytes=expected_size,
+                sha1=receipt_sha1,
+                reason="unverified_new_file",
+                message="新上传文件未通过核验，已保留原文件",
+            )
+        if overwrite_existing is not None:
+            try:
+                final_fid = await self._finalize_overwrite(
+                    client,
+                    parent_id=parent_id,
+                    upload_name=upload_name,
+                    final_name=final_name,
+                    new_fid=new_fid,
+                    overwrite_existing=overwrite_existing,
+                    checkpoint=checkpoint,
+                    expected_size=expected_size,
+                    expected_sha1=expected_sha1,
+                    existing_files=existing_files,
+                )
+            except Exception as exc:
+                if getattr(exc, "error_type", "") == "TaskCancelled":
+                    raise
+                return _quark_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=parent_id,
+                    name=final_name,
+                    size_bytes=expected_size,
+                    sha1=receipt_sha1,
+                    reason="overwrite_failed",
+                    message="覆盖替换重命名失败，已尝试保留原文件",
+                )
+            if not final_fid or final_fid == old_num_id:
+                return _quark_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=parent_id,
+                    name=final_name,
+                    size_bytes=expected_size,
+                    sha1=receipt_sha1,
+                    reason="unverified_new_file",
+                    message="新上传文件未通过核验，已保留原文件",
+                )
+            new_fid = final_fid
+        else:
+            verified = await self._verify_uploaded_file(
+                file_id=new_fid,
+                parent_id=parent_id,
+                expected_name=upload_name,
+                expected_size=expected_size,
+                expected_sha1=expected_sha1,
+                exclude_ids=exclude_ids,
+                checkpoint=checkpoint,
+            )
+            if verified is None:
+                return _quark_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=parent_id,
+                    name=final_name,
+                    size_bytes=expected_size,
+                    sha1=receipt_sha1,
+                    reason="unverified_new_file",
+                    message="新上传文件未通过核验，已保留原文件",
+                )
+        return _quark_receipt(
+            status="succeeded",
+            mode=mode,
+            parent_id=parent_id,
+            name=final_name,
+            size_bytes=expected_size,
+            file_id=new_fid,
+            sha1=receipt_sha1,
+        )
+
+    async def ensure_folder(self, *, parent_id: str, name: str, checkpoint) -> tuple[str, bool]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", pid):
+            raise AppError("目录标识无效", 400, "ValidationError")
+        clean_name = _clean_text(name)
+        if not clean_name:
+            raise AppError("目录名称无效", 400, "ValidationError")
+        rows = await self.browse(pid)
+        for row in rows:
+            if row.get("is_dir") and row.get("name") == clean_name:
+                return str(row["file_id"]), False
+        raw_parent = self._mapper.from_numeric_id(pid)
+        async with self as owner:
+            assert owner._client is not None
+            folder_id = await self._create_folder(owner._client, raw_parent, clean_name, pid, checkpoint)
+        checkpoint()
+        return folder_id, True
+
+    async def list_existing_files(self, *, parent_id: str, checkpoint) -> dict[str, dict[str, Any]]:
+        checkpoint()
+        pid = str(parent_id or "0")
+        rows = await self.browse(pid)
+        existing: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row.get("is_dir"):
+                continue
+            name = row.get("name")
+            if isinstance(name, str) and name:
+                existing[name] = _quark_node_dict(str(row["file_id"]), pid, name, False, int(row.get("size_bytes") or 0))
+        return existing
+
+    async def rapid_transfer_file(
+        self,
+        *,
+        target: dict,
+        parent_id: str,
+        challenge,
+        checkpoint,
+        conflict_policy: str = "skip",
+        existing_files: dict[str, dict] | None = None,
+        download=None,
+        allow_direct_fallback: bool = False,
+    ) -> dict[str, Any]:
+        del challenge, allow_direct_fallback
+        pid = str(parent_id or "0")
+        raw_name = target.get("name") if isinstance(target, dict) else ""
+        raw_size = target.get("size_bytes") if isinstance(target, dict) else 0
+        size_bytes = raw_size if type(raw_size) is int and raw_size > 0 else 0
+        name = _clean_text(str(raw_name or ""))
+        if not re.fullmatch(r"0|[1-9][0-9]{0,24}", pid) or not name or size_bytes <= 0:
+            return _quark_receipt(
+                status="failed",
+                mode="failed",
+                parent_id=pid,
+                name=name or str(raw_name or ""),
+                size_bytes=size_bytes,
+                reason="invalid_target",
+                message="缺少有效的文件名、大小或目标目录",
+            )
+        if conflict_policy not in ("skip", "rename", "overwrite"):
+            raise AppError("不支持的冲突处理策略", 400, "ValidationError")
+
+        checkpoint()
+        if existing_files is None:
+            existing_files = await self.list_existing_files(parent_id=pid, checkpoint=checkpoint)
+        final_name = name
+        upload_name = name
+        overwrite_existing: dict[str, Any] | None = None
+        existing = existing_files.get(name) if isinstance(existing_files, dict) else None
+        if existing is not None:
+            if conflict_policy == "skip":
+                return _quark_receipt(
+                    status="skipped",
+                    mode="skipped",
+                    parent_id=pid,
+                    name=name,
+                    size_bytes=size_bytes,
+                    file_id=str(existing.get("file_id") or ""),
+                    reason="already_exists",
+                    message="目标目录已存在同名文件",
+                )
+            if conflict_policy == "rename":
+                final_name = _quark_next_conflict_name(name, existing_files)
+                upload_name = final_name
+            else:
+                overwrite_existing = existing
+                upload_name = _quark_temp_overwrite_name(name, existing_files)
+
+        checksums = target.get("checksums") if isinstance(target, dict) and isinstance(target.get("checksums"), dict) else {}
+        target_sha1 = str((target.get("sha1") if isinstance(target, dict) else "") or checksums.get("sha1") or "").upper()
+        raw_parent = self._mapper.from_numeric_id(pid)
+        mime_type = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
+        now_ms = int(time.time() * 1000)
+
+        async with self as owner:
+            assert owner._client is not None
+            client = owner._client
+            pre_resp = await client.post(
+                "https://drive-pc.quark.cn/1/clouddrive/file/upload/pre?pr=ucpro&fr=pc",
+                json={
+                    "ccp_hash_update": True,
+                    "dir_name": "",
+                    "file_name": upload_name,
+                    "format_type": mime_type,
+                    "l_created_at": now_ms,
+                    "l_updated_at": now_ms,
+                    "pdir_fid": raw_parent,
+                    "size": size_bytes,
+                },
+                headers=_quark_json_headers(self._cookie),
+            )
+            checkpoint()
+            pre_body = _quark_safe_json(pre_resp)
+            pre_code = pre_body.get("code")
+            pre_msg = str(pre_body.get("message") or pre_body.get("msg") or "")
+            if pre_resp.status_code in (401, 403) or pre_code in (31001, 401, 403):
+                raise AppError("夸克网盘登录凭据已失效或已过期，请前往设置重新登录", 400, "ConfigurationError")
+            if pre_resp.status_code >= 400 or (pre_code is not None and pre_code not in (0, 200)):
+                if pre_code == 32003 or "capacity limit" in pre_msg.lower():
+                    return _quark_receipt(
+                        status="failed",
+                        mode="failed",
+                        parent_id=pid,
+                        name=final_name,
+                        size_bytes=size_bytes,
+                        reason="quota_exceeded",
+                        message=pre_msg or "夸克网盘存储空间不足",
+                    )
+                reason = f"quark_error_{pre_code}" if pre_code not in (None, 0) else f"http_{pre_resp.status_code}"
+                return _quark_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=pid,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason=reason,
+                    message=pre_msg or f"夸克上传预处理失败（HTTP {pre_resp.status_code}）",
+                )
+
+            data = pre_body.get("data") if isinstance(pre_body.get("data"), dict) else {}
+            if data.get("finish"):
+                raw_new_fid = str(data.get("fid") or "")
+                return await self._confirm_and_finalize(
+                    client,
+                    parent_id=pid,
+                    upload_name=upload_name,
+                    final_name=final_name,
+                    raw_new_fid=raw_new_fid,
+                    expected_size=size_bytes,
+                    expected_sha1=target_sha1,
+                    overwrite_existing=overwrite_existing,
+                    existing_files=existing_files,
+                    checkpoint=checkpoint,
+                    mode="instant_reuse",
+                )
+
+            if download is None:
+                return _quark_receipt(
+                    status="failed",
+                    mode="failed",
+                    parent_id=pid,
+                    name=final_name,
+                    size_bytes=size_bytes,
+                    reason="download_required",
+                    message="夸克上传需要开启回源读取以计算摘要或上传文件",
+                )
+
+            task_id = str(data.get("task_id") or "")
+            obj_key = str(data.get("obj_key") or "")
+            upload_id = str(data.get("upload_id") or "")
+            bucket = str(data.get("bucket") or "")
+            upload_url = str(data.get("upload_url") or "")
+            auth_info = str(data.get("auth_info") or "")
+            callback = data.get("callback")
+            metadata = pre_body.get("metadata") if isinstance(pre_body.get("metadata"), dict) else {}
+            raw_part_size = metadata.get("part_size") or data.get("part_size") or _QUARK_DEFAULT_PART_SIZE
+            try:
+                part_size = int(raw_part_size)
+            except (TypeError, ValueError):
+                part_size = _QUARK_DEFAULT_PART_SIZE
+            if part_size < 1 or part_size > _QUARK_DIRECT_MEM_LIMIT:
+                part_size = _QUARK_DEFAULT_PART_SIZE
+            if size_bytes > part_size * _QUARK_MAX_OSS_PARTS:
+                part_size = (size_bytes + _QUARK_MAX_OSS_PARTS - 1) // _QUARK_MAX_OSS_PARTS
+
+            resource = await download()
+            checkpoint()
+            src_url = _quark_validate_source_url((resource or {}).get("url"))
+            src_headers = dict((resource or {}).get("headers") or {})
+            sha1_upper = ""
+            parts: list[tuple[int, str]] = []
+
+            if size_bytes <= _QUARK_DIRECT_MEM_LIMIT:
+                buf = bytearray()
+                md5_h = hashlib.md5()
+                sha1_h = hashlib.sha1()
+                async with client.stream("GET", src_url, headers=src_headers, follow_redirects=False) as src_resp:
+                    if src_resp.status_code != 200:
+                        return _quark_receipt(
+                            status="failed",
+                            mode="failed",
+                            parent_id=pid,
+                            name=final_name,
+                            size_bytes=size_bytes,
+                            reason="source_download_failed",
+                            message=f"源文件读取失败（HTTP {src_resp.status_code}）",
+                        )
+                    async for chunk in src_resp.aiter_bytes(1024 * 1024):
+                        checkpoint()
+                        if len(buf) + len(chunk) > _QUARK_DIRECT_MEM_LIMIT:
+                            return _quark_receipt(
+                                status="failed",
+                                mode="failed",
+                                parent_id=pid,
+                                name=final_name,
+                                size_bytes=size_bytes,
+                                reason="source_size_mismatch",
+                                message="源文件大小超出内存直传限制",
+                            )
+                        buf.extend(chunk)
+                        md5_h.update(chunk)
+                        sha1_h.update(chunk)
+                if len(buf) != size_bytes:
+                    return _quark_receipt(
+                        status="failed",
+                        mode="failed",
+                        parent_id=pid,
+                        name=final_name,
+                        size_bytes=size_bytes,
+                        reason="source_size_mismatch",
+                        message="源文件实际大小与元数据不一致",
+                    )
+                sha1_upper = sha1_h.hexdigest().upper()
+                checkpoint()
+                hash_resp = await client.post(
+                    "https://drive-pc.quark.cn/1/clouddrive/file/update/hash?pr=ucpro&fr=pc",
+                    json={"md5": md5_h.hexdigest(), "sha1": sha1_h.hexdigest(), "task_id": task_id},
+                    headers=_quark_json_headers(self._cookie),
+                )
+                checkpoint()
+                hash_body = _raise_for_quark_response(hash_resp, default_msg="夸克秒传哈希校验失败")
+                hash_data = hash_body.get("data") if isinstance(hash_body.get("data"), dict) else {}
+                if hash_data.get("finish"):
+                    raw_new_fid = str(hash_data.get("fid") or data.get("fid") or "")
+                    return await self._confirm_and_finalize(
+                        client,
+                        parent_id=pid,
+                        upload_name=upload_name,
+                        final_name=final_name,
+                        raw_new_fid=raw_new_fid,
+                        expected_size=size_bytes,
+                        expected_sha1=sha1_upper or target_sha1,
+                        overwrite_existing=overwrite_existing,
+                        existing_files=existing_files,
+                        checkpoint=checkpoint,
+                        mode="instant_reuse",
+                        receipt_sha1=sha1_upper,
+                    )
+
+                upload_base_url, _ = _quark_build_oss_upload_url(upload_url, bucket, obj_key)
+                part_num = 1
+                for offset in range(0, len(buf), part_size):
+                    etag = await self._upload_part(
+                        client,
+                        task_id=task_id,
+                        auth_info=auth_info,
+                        bucket=bucket,
+                        obj_key=obj_key,
+                        upload_id=upload_id,
+                        upload_base_url=upload_base_url,
+                        part_num=part_num,
+                        data=bytes(buf[offset:offset + part_size]),
+                        checkpoint=checkpoint,
+                    )
+                    parts.append((part_num, etag))
+                    part_num += 1
+            else:
+                upload_base_url, _ = _quark_build_oss_upload_url(upload_url, bucket, obj_key)
+                chunk_buf = bytearray()
+                part_num = 1
+                total_sent = 0
+                async with client.stream("GET", src_url, headers=src_headers, follow_redirects=False) as src_resp:
+                    if src_resp.status_code != 200:
+                        return _quark_receipt(
+                            status="failed",
+                            mode="failed",
+                            parent_id=pid,
+                            name=final_name,
+                            size_bytes=size_bytes,
+                            reason="source_download_failed",
+                            message=f"源文件读取失败（HTTP {src_resp.status_code}）",
+                        )
+                    async for block in src_resp.aiter_bytes(1024 * 1024):
+                        checkpoint()
+                        chunk_buf.extend(block)
+                        total_sent += len(block)
+                        while len(chunk_buf) >= part_size:
+                            piece = bytes(chunk_buf[:part_size])
+                            del chunk_buf[:part_size]
+                            etag = await self._upload_part(
+                                client,
+                                task_id=task_id,
+                                auth_info=auth_info,
+                                bucket=bucket,
+                                obj_key=obj_key,
+                                upload_id=upload_id,
+                                upload_base_url=upload_base_url,
+                                part_num=part_num,
+                                data=piece,
+                                checkpoint=checkpoint,
+                            )
+                            parts.append((part_num, etag))
+                            part_num += 1
+                if chunk_buf:
+                    etag = await self._upload_part(
+                        client,
+                        task_id=task_id,
+                        auth_info=auth_info,
+                        bucket=bucket,
+                        obj_key=obj_key,
+                        upload_id=upload_id,
+                        upload_base_url=upload_base_url,
+                        part_num=part_num,
+                        data=bytes(chunk_buf),
+                        checkpoint=checkpoint,
+                    )
+                    parts.append((part_num, etag))
+                if total_sent != size_bytes:
+                    return _quark_receipt(
+                        status="failed",
+                        mode="failed",
+                        parent_id=pid,
+                        name=final_name,
+                        size_bytes=size_bytes,
+                        reason="source_size_mismatch",
+                        message="源文件实际大小与元数据不一致",
+                    )
+
+            await self._complete_multipart(
+                client,
+                task_id=task_id,
+                auth_info=auth_info,
+                bucket=bucket,
+                obj_key=obj_key,
+                upload_id=upload_id,
+                upload_base_url=upload_base_url,
+                callback=callback,
+                parts=parts,
+                checkpoint=checkpoint,
+            )
+            fin_resp = await client.post(
+                "https://drive-pc.quark.cn/1/clouddrive/file/upload/finish?pr=ucpro&fr=pc",
+                json={"obj_key": obj_key, "task_id": task_id},
+                headers=_quark_json_headers(self._cookie),
+            )
+            checkpoint()
+            fin_body = _raise_for_quark_response(fin_resp, default_msg="夸克上传完成确认失败")
+            fin_data = fin_body.get("data") if isinstance(fin_body.get("data"), dict) else {}
+            raw_new_fid = str(fin_data.get("fid") or data.get("fid") or "")
+            return await self._confirm_and_finalize(
+                client,
+                parent_id=pid,
+                upload_name=upload_name,
+                final_name=final_name,
+                raw_new_fid=raw_new_fid,
+                expected_size=size_bytes,
+                expected_sha1=sha1_upper or target_sha1,
+                overwrite_existing=overwrite_existing,
+                existing_files=existing_files,
+                checkpoint=checkpoint,
+                mode="direct",
+                receipt_sha1=sha1_upper,
+            )
+
+    async def move_file(self, *, target: dict, parent_id: str, download, challenge, checkpoint) -> dict[str, Any]:
+        receipt = await self.rapid_transfer_file(
+            target=target,
+            parent_id=parent_id,
+            challenge=challenge,
+            checkpoint=checkpoint,
+            conflict_policy="skip",
+            download=download,
+            allow_direct_fallback=True,
+        )
+        if receipt.get("status") == "failed":
+            raise AppError(receipt.get("message") or "夸克文件迁移失败", 502, "ExternalServiceError")
+        return receipt
+
+
 class QuarkPlugin:
     id = 'quark'
     name = '夸克网盘'
     kind = 'drive_adapter'
-    version = '1.1.1'
+    version = '1.1.7'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
@@ -2205,15 +3511,70 @@ class QuarkPlugin:
         'drive_login',
         'link_recognition',
         'linked_share_read',
+        'share_update_watch',
         'owned_file_resource',
+        'peer_files',
+        'peer_move',
     )
     config_fields = ()
     login_apps = QUARK_LOGIN_APPS
+    supports_cloud_share_edit = False
+    login_devices = ()
+    cookie_hint = '粘贴包含 __puus=... 的完整 Cookie'
+    share_url_template = 'https://pan.quark.cn/s/{share_code}'
+    share_code_query_param = 'pwd'
+    share_durations = (-1, 7, 1)
+    share_receive_code_pattern = r'^[A-Za-z0-9]{4}$'
     share_playback_account_mode_key = 'quark.share.account.pc'
+    share_playback_account_mode_label = '夸克分享直连（PC）'
     share_playback_current_mode_key = 'quark.share.current.pc'
 
     def __init__(self, config=None):
         self.config = config or {}
+
+    @staticmethod
+    def encode_strm_locator(target):
+        if not isinstance(target, dict):
+            return None
+        kind = str(target.get('kind') or '').strip().lower()
+        try:
+            if kind == 'file':
+                parent = _strm_enc_field(str(target.get('parent_id') or '0'))
+                fid = _strm_enc_field(str(target.get('file_id') or ''))
+                return f'f:{parent}:{fid}'
+            if kind == 'share':
+                sc = _strm_enc_field(str(target.get('share_code') or ''))
+                rc = _strm_enc_field(str(target.get('receive_code') or ''), allow_empty=True)
+                parent = _strm_enc_field(str(target.get('parent_id') or '0'))
+                fid = _strm_enc_field(str(target.get('file_id') or ''))
+                return f's:{sc}:{rc}:{parent}:{fid}'
+        except ValueError:
+            return None
+        return None
+
+    @staticmethod
+    def decode_strm_locator(prefix, locator):
+        if prefix not in {'s', 'd'} or type(locator) is not str or not locator or len(locator) > 4096:
+            return None
+        parts = locator.split(':')
+        try:
+            if parts[0] == 'f' and len(parts) == 3:
+                return {
+                    'kind': 'file',
+                    'parent_id': _strm_dec_field(parts[1]),
+                    'file_id': _strm_dec_field(parts[2]),
+                }
+            if parts[0] == 's' and len(parts) == 5:
+                return {
+                    'kind': 'share',
+                    'share_code': _strm_dec_field(parts[1]),
+                    'receive_code': _strm_dec_field(parts[2], allow_empty=True),
+                    'parent_id': _strm_dec_field(parts[3]),
+                    'file_id': _strm_dec_field(parts[4]),
+                }
+        except ValueError:
+            return None
+        return None
 
     @staticmethod
     def recognize_share_link(url: str, access_codes: tuple[str, ...] = ()) -> RecognitionMatch | None:
@@ -2264,6 +3625,14 @@ class QuarkPlugin:
         return QuarkCompanionAdapter(cookie)
 
     @staticmethod
+    def peer_file_adapter(cookie):
+        return QuarkPeerFileAdapter(cookie)
+
+    @staticmethod
+    def peer_move_adapter(cookie):
+        return QuarkPeerMoveAdapter(cookie)
+
+    @staticmethod
     def transfer_capabilities():
         return ('file', 'directory', 'share')
 
@@ -2278,6 +3647,18 @@ class QuarkPlugin:
     @staticmethod
     def parse_and_normalize_cookie(cookie):
         return parse_and_normalize_quark_cookie(cookie)
+
+    @staticmethod
+    def playback_profile(raw_cookie, *, user_agent=None):
+        cleaned = (raw_cookie or '').strip()
+        puus_parts = [p.strip() for p in cleaned.split(';') if p.strip().startswith('__puus=')]
+        minimal = '; '.join(puus_parts) if puus_parts else cleaned
+        return {
+            'cookie': minimal,
+            'full_cookie': cleaned,
+            'user_agent': user_agent or QUARK_PC_USER_AGENT,
+            'referer': 'https://pan.quark.cn/',
+        }
 
     async def verify_cookie(self, cookie, *, transport=None):
         norm_cookie, uid = parse_and_normalize_quark_cookie(cookie)

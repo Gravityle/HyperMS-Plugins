@@ -5,7 +5,7 @@
     "id": "guangya",
     "name": "光鸭网盘",
     "kind": "drive_adapter",
-    "version": "1.1.1",
+    "version": "1.1.7",
     "type_contract_version": 1,
     "sdk_version": 1,
     "content_types": [
@@ -25,7 +25,10 @@
       "drive_login",
       "link_recognition",
       "linked_share_read",
-      "owned_file_resource"
+      "share_update_watch",
+      "owned_file_resource",
+      "peer_files",
+      "peer_move"
     ],
     "config_fields": []
   },

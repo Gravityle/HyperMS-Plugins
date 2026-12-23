@@ -120,7 +120,7 @@ def _location(data, parent_id):
             if _id(part.get("pid")) != previous:
                 raise _error()
             name = _name(_first(part, ("name", "n")))
-            if "/" in name or "\\" in name:
+            if "/" in name:
                 raise _error()
             names.append(name)
         ids.append(cid)
@@ -155,10 +155,15 @@ def _node(raw, parent_id, parent_path):
     if parent_key in raw and _id(raw[parent_key]) != parent_id:
         raise _error()
     name = _name(_first(raw, ("n", "name", "fn", "file_name")))
-    if "/" in name or "\\" in name:
+    if "/" in name:
         raise _error()
     size_value = _first(raw, ("s", "size", "fs"), 0 if is_dir else None)
     size = _integer(size_value)
+    sha1 = None
+    if not is_dir:
+        raw_sha = _first(raw, ("sha", "sha1"))
+        if isinstance(raw_sha, str) and re.fullmatch(r"[0-9A-Fa-f]{40}", raw_sha.strip()):
+            sha1 = raw_sha.strip().upper()
     path = parent_path.rstrip("/") + "/" + name if parent_path else name
     return ShareNode(
         file_id=identity,
@@ -169,6 +174,7 @@ def _node(raw, parent_id, parent_path):
         size_bytes=size,
         modified_at=_modified(raw),
         is_video=not is_dir and name.rsplit(".", 1)[-1].casefold() in _VIDEO_SUFFIXES,
+        sha1=sha1,
     )
 
 
@@ -234,14 +240,16 @@ class P115ShareReader(p115._ClientOwner):
         value = json.loads(content)
         if self._read_budget is not None:
             self._read_budget.check()
-        if self._validation_capture is not None and isinstance(value, dict) and (
+        if isinstance(value, dict) and (
             value.get("state") is False or value.get("state") == 0
         ):
             raw_msg = str(value.get("error") or value.get("msg") or value.get("message") or "")
             raw_errno = value.get("errno") or value.get("errNo") or value.get("errcode")
             errno_int = int(raw_errno) if isinstance(raw_errno, (int, str)) and str(raw_errno).lstrip("-").isdigit() else None
             if errno_int in _VALIDATION_INVALID_ERRNOS or any(k in raw_msg.lower() for k in _VALIDATION_INVALID_SHARE_KEYWORDS):
-                self._validation_capture["invalid_reason"] = "远端分享已取消、不存在或提取码错误"
+                if self._validation_capture is not None:
+                    self._validation_capture["invalid_reason"] = "远端分享已取消、不存在或提取码错误"
+                raise AppError("远端分享已取消、不存在或提取码错误", 410, "ShareUnavailableError")
         if (not isinstance(value, dict)
                 or not (value.get("state") is True or type(value.get("state")) is int and value["state"] == 1)
                 or not isinstance(value.get("data"), dict)):
@@ -285,6 +293,8 @@ class P115ShareReader(p115._ClientOwner):
         except (TimeoutError, httpx.TimeoutException):
             raise _timeout() from None
         except AppError as exc:
+            if exc.status == 410:
+                raise
             if exc.status == 504:
                 raise _timeout() from None
             raise _error() from None
@@ -352,6 +362,8 @@ class P115ShareReader(p115._ClientOwner):
         except (TimeoutError, httpx.TimeoutException):
             raise _timeout() from None
         except AppError as exc:
+            if exc.status == 410:
+                raise
             if exc.status == 504:
                 raise _timeout() from None
             raise _error() from None

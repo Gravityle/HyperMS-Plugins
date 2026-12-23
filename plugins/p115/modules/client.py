@@ -107,7 +107,12 @@ async def _request_bytes(
         extensions={"timeout": httpx.Timeout(effective_timeout).as_dict()},
     )
     directory_json = (
-        url in {"https://webapi.115.com/files", "https://webapi.115.com/share/snap", "https://webapi.115.com/files/index_info"}
+        url in {
+            "https://webapi.115.com/files",
+            "https://webapi.115.com/files/get_info",
+            "https://webapi.115.com/share/snap",
+            "https://webapi.115.com/files/index_info",
+        }
         and data is None
         and not png
     )
