@@ -142,7 +142,7 @@
       "id": "p115",
       "name": "115网盘",
       "kind": "drive_adapter",
-      "version": "1.1.2",
+      "version": "1.1.10",
       "path": "plugins/p115",
       "description": "115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别适配器",
       "content_types": [
@@ -163,17 +163,19 @@
         "drive_login",
         "link_recognition",
         "linked_share_read",
+        "share_update_watch",
         "owned_file_resource",
         "peer_files",
         "peer_move",
-        "resource_actions"
+        "resource_actions",
+        "task_queue"
       ]
     },
     {
       "id": "quark",
       "name": "夸克网盘",
       "kind": "drive_adapter",
-      "version": "1.1.1",
+      "version": "1.1.7",
       "path": "plugins/quark",
       "description": "夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器",
       "content_types": [
@@ -193,14 +195,17 @@
         "drive_login",
         "link_recognition",
         "linked_share_read",
-        "owned_file_resource"
+        "share_update_watch",
+        "owned_file_resource",
+        "peer_files",
+        "peer_move"
       ]
     },
     {
       "id": "guangya",
       "name": "光鸭网盘",
       "kind": "drive_adapter",
-      "version": "1.1.1",
+      "version": "1.1.7",
       "path": "plugins/guangya",
       "description": "光鸭网盘目录读取、分享浏览、转存与链接识别适配器",
       "content_types": [
@@ -220,7 +225,10 @@
         "drive_login",
         "link_recognition",
         "linked_share_read",
-        "owned_file_resource"
+        "share_update_watch",
+        "owned_file_resource",
+        "peer_files",
+        "peer_move"
       ]
     },
     {
