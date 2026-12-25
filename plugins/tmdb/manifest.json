@@ -5,7 +5,7 @@
     "id": "tmdb",
     "name": "TMDB",
     "kind": "poster_source",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "type_contract_version": 1,
     "sdk_version": 1,
     "content_types": [
@@ -15,7 +15,8 @@
     "capabilities": [
       "recommendation",
       "image_request",
-      "metadata_search"
+      "metadata_search",
+      "host_http"
     ],
     "encrypted_config_fields": [
       "api_key"

@@ -211,12 +211,12 @@ class TMDBPlugin:
     id = "tmdb"
     name = "TMDB"
     kind = "poster_source"
-    version = "1.0.4"
+    version = "1.0.5"
     type_contract_version = 1
     sdk_version = 1
     content_types = ("video",)
     resource_types = ()
-    capabilities = ("recommendation", "image_request", "metadata_search")
+    capabilities = ("recommendation", "image_request", "metadata_search", "host_http")
     default_source = "tmdb-editor-picks"
     encrypted_config_fields = ("api_key",)
     proxy_probe_targets = (
@@ -293,6 +293,19 @@ class TMDBPlugin:
         self._api_key = raw.get("api_key", "")
         self._language = normalize_tmdb_language(raw.get("language", ""))
         self._client = client
+        self._context = None
+
+    def set_context(self, context) -> None:
+        self._context = context
+
+    def _proxy_url(self) -> str | None:
+        ctx = self._context
+        if ctx is None:
+            return None
+        try:
+            return ctx.http.resolve_proxy_url()
+        except Exception:
+            return None
 
     def sources(self) -> list[dict]:
         filters = [
@@ -340,6 +353,7 @@ class TMDBPlugin:
             api_key=self._api_key,
             language=self._language,
             client=self._client,
+            proxy_url=self._proxy_url(),
         )
 
     def metadata_sources(self) -> list[dict]:
@@ -363,7 +377,7 @@ class TMDBPlugin:
             raise AppError("元数据源不存在", 404, "NotFoundError")
         if isinstance(self._api_key, dict):
             raise AppError("保存的 TMDB 凭据未解密，请重新配置", 503, "ConfigurationError")
-        return TMDBMetadataProvider(api_key=self._api_key, language=self._language)
+        return TMDBMetadataProvider(api_key=self._api_key, language=self._language, proxy_url=self._proxy_url())
 
     def resource_request(self, url: str) -> dict:
         if not isinstance(url, str) or not re.fullmatch(
@@ -404,6 +418,7 @@ class TMDBDiscoveryProvider:
         api_key: str = "",
         language: str = DEFAULT_TMDB_LANGUAGE,
         client: httpx.Client | None = None,
+        proxy_url: str | None = None,
     ):
         if source_key not in LISTINGS:
             raise AppError("推荐源不存在", 404, "NotFoundError")
@@ -411,6 +426,7 @@ class TMDBDiscoveryProvider:
         self._api_key = api_key
         self._language = normalize_tmdb_language(language, strict=True)
         self._client = client
+        self._proxy_url = (proxy_url or "").strip() or None
 
     def recommendations(self, *, source_key: str, page: int, filters: dict) -> dict:
         if source_key and source_key != self.source_key:
@@ -455,6 +471,54 @@ class TMDBDiscoveryProvider:
             "source_name": LISTINGS[self.source_key][0],
         }
 
+    def search(self, *, source_key: str, keyword: str, page: int = 1, filters: dict | None = None) -> dict:
+        if source_key and source_key != self.source_key:
+            raise AppError("推荐源与适配器不匹配", 400)
+        if not self._api_key:
+            raise AppError("TMDB 搜索需要先配置 API Key", 400)
+        cleaned = _text(keyword)
+        if not cleaned:
+            raise AppError("搜索关键词不能为空", 400)
+        if len(cleaned) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+            raise AppError("搜索关键词格式无效", 400)
+        page = max(1, int(page or 1))
+        filters = dict(filters or {})
+        media = _text(filters.get("media_type")).lower()
+        if media not in {"movie", "tv"}:
+            media = "multi"
+        params = {
+            "api_key": self._api_key,
+            "language": self._language,
+            "query": cleaned,
+            "page": page,
+            "include_adult": "false",
+        }
+        year_val = _number(filters.get("year"), True)
+        if year_val is not None and media in {"movie", "tv"}:
+            params["year" if media == "movie" else "first_air_date_year"] = year_val
+        data = self._request("https://api.themoviedb.org/3/search/" + media, params, api=True)
+        try:
+            payload = json.loads(data)
+        except (ValueError, UnicodeError, RecursionError):
+            raise AppError("TMDB 返回的数据格式无效", 502, "ExternalServiceError") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list) or len(payload["results"]) > 100:
+            raise AppError("TMDB 返回的数据格式无效", 502, "ExternalServiceError")
+        items = [
+            card
+            for raw in payload["results"]
+            if isinstance(raw, dict) and (card := self._api_card(raw, "movie" if media == "multi" else media))
+        ]
+        total = _number(payload.get("total_results"), True) or 0
+        total_pages = _number(payload.get("total_pages"), True) or 0
+        return {
+            "items": items,
+            "total": max(0, total),
+            "has_more": page < total_pages,
+            "page": page,
+            "source_key": self.source_key,
+            "source_name": LISTINGS[self.source_key][0],
+        }
+
     def _request(self, url, params, *, api):
         def fetch(client):
             with client.stream(
@@ -483,7 +547,10 @@ class TMDBDiscoveryProvider:
         try:
             if self._client is not None:
                 return fetch(self._client)
-            with httpx.Client(trust_env=False, follow_redirects=False, timeout=15.0) as client:
+            client_kwargs: dict[str, object] = {"trust_env": False, "follow_redirects": False, "timeout": 15.0}
+            if self._proxy_url:
+                client_kwargs["proxy"] = self._proxy_url
+            with httpx.Client(**client_kwargs) as client:
                 return fetch(client)
         except httpx.HTTPError:
             # HTTP exceptions contain the query URL, including the API key.
@@ -630,10 +697,12 @@ class TMDBMetadataProvider:
         api_key: str = "",
         language: str = DEFAULT_TMDB_LANGUAGE,
         client: httpx.AsyncClient | None = None,
+        proxy_url: str | None = None,
     ):
         self._api_key = api_key.strip() if isinstance(api_key, str) else ""
         self._language = normalize_tmdb_language(language, strict=True)
         self._client = client
+        self._proxy_url = (proxy_url or "").strip() or None
 
     def _validate(self, media_type):
         if media_type not in ("movie", "tv"):
@@ -1049,7 +1118,10 @@ class TMDBMetadataProvider:
         try:
             if self._client is not None:
                 return await fetch(self._client)
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=15.0) as client:
+            client_kwargs: dict[str, object] = {"trust_env": False, "follow_redirects": False, "timeout": 15.0}
+            if self._proxy_url:
+                client_kwargs["proxy"] = self._proxy_url
+            async with httpx.AsyncClient(**client_kwargs) as client:
                 return await fetch(client)
         except AppError:
             raise

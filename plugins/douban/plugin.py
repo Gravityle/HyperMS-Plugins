@@ -15,6 +15,7 @@ from hms.sdk.v1.errors import AppError
 
 SOURCE_NAMES = {"douban-tv": "豆瓣热门剧集", "douban-movie": "豆瓣热门电影"}
 BASE_URL = "https://m.douban.com/rexxar/api/v2/subject/recent_hot/"
+SEARCH_URL = "https://movie.douban.com/j/subject_suggest"
 PAGE_SIZE = 20
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 HEADERS = {
@@ -132,6 +133,106 @@ class DoubanDiscoveryProvider:
             "has_more": has_more,
             "items": items,
         }
+
+    def search(self, *, source_key: str, keyword: str, page: int = 1, filters: dict | None = None) -> dict:
+        key = source_key or self.source_key
+        if key not in SOURCE_NAMES:
+            raise ValueError("Unsupported discovery source")
+        cleaned = str(keyword or "").strip()
+        if not cleaned:
+            raise AppError("搜索关键词不能为空", 400)
+        if len(cleaned) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+            raise AppError("搜索关键词格式无效", 400)
+        page = max(1, int(page or 1))
+        if page > 1:
+            return {
+                "source_key": key,
+                "source_name": SOURCE_NAMES[key],
+                "page": page,
+                "total": 0,
+                "has_more": False,
+                "items": [],
+            }
+        filters = dict(filters or {})
+        media_filter = str(filters.get("media_type") or "").strip().lower()
+        if media_filter not in {"", "all", "movie", "tv"}:
+            media_filter = ""
+        if self._client is None:
+            with httpx.Client(trust_env=False, follow_redirects=False, timeout=15.0) as client:
+                rows = self._request_suggest(client, cleaned)
+        else:
+            rows = self._request_suggest(self._client, cleaned)
+        items = []
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            item_type = str(raw.get("type") or "").strip().lower()
+            if item_type not in {"movie", "tv"}:
+                continue
+            if media_filter in {"movie", "tv"} and item_type != media_filter:
+                continue
+            external_id = raw.get("id")
+            title = raw.get("title")
+            if (
+                isinstance(external_id, bool)
+                or not isinstance(external_id, (str, int))
+                or not str(external_id).strip()
+                or not isinstance(title, str)
+                or not title.strip()
+            ):
+                continue
+            sub_title = raw.get("sub_title")
+            original_title = sub_title.strip() if isinstance(sub_title, str) else ""
+            year_raw = str(raw.get("year") or "").strip()
+            year = int(year_raw) if re.fullmatch(r"(19|20)\d{2}", year_raw) else None
+            items.append({
+                "source_key": key,
+                "external_id": str(external_id).strip(),
+                "tmdb_id": "",
+                "title": title.strip(),
+                "media_type": item_type,
+                "poster_url": _image_url(raw.get("img") or ""),
+                "original_title": original_title,
+                "year": year,
+                "rating": None,
+                "overview": "",
+                "genres": [],
+            })
+        return {
+            "source_key": key,
+            "source_name": SOURCE_NAMES[key],
+            "page": 1,
+            "total": len(items),
+            "has_more": False,
+            "items": items,
+        }
+
+    @staticmethod
+    def _request_suggest(client: httpx.Client, keyword: str) -> list:
+        with client.stream(
+            "GET",
+            SEARCH_URL,
+            params={"q": keyword},
+            headers=HEADERS,
+            timeout=15.0,
+            follow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+                raise DiscoveryResponseError("Discovery response exceeds size limit")
+            content = bytearray()
+            for chunk in response.iter_bytes():
+                if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise DiscoveryResponseError("Discovery response exceeds size limit")
+                content.extend(chunk)
+            try:
+                payload = json.loads(content)
+            except (ValueError, UnicodeError, RecursionError):
+                raise DiscoveryResponseError("Invalid discovery JSON") from None
+        if not isinstance(payload, list):
+            raise DiscoveryResponseError("Invalid discovery search items")
+        return payload[:50]
 
     def _page(self, client: httpx.Client, query: str, params: dict, page: int) -> dict:
         payload = self._request(client, query, params)
@@ -259,12 +360,20 @@ class BoundDoubanDiscoveryProvider(DoubanDiscoveryProvider):
             item["content_type"] = "video"
         return result
 
+    def search(self, *, source_key: str, keyword: str, page: int = 1, filters: dict | None = None) -> dict:
+        if source_key and source_key != self.source_key:
+            raise AppError("推荐源与适配器不匹配", 400)
+        result = super().search(source_key=source_key, keyword=keyword, page=page, filters=filters)
+        for item in result.get("items", []):
+            item["content_type"] = "video"
+        return result
+
 
 class DoubanPlugin:
     id = "douban"
     name = "豆瓣"
     kind = "poster_source"
-    version = "1.0.0"
+    version = "1.0.1"
     type_contract_version = 1
     sdk_version = 1
     content_types = ("video",)

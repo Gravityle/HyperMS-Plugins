@@ -10,7 +10,7 @@
       "id": "douban",
       "name": "豆瓣",
       "kind": "poster_source",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "path": "plugins/douban",
       "description": "豆瓣热门电影、剧集、综艺与片单推荐来源",
       "content_types": [
@@ -26,7 +26,7 @@
       "id": "tmdb",
       "name": "TMDB",
       "kind": "poster_source",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "path": "plugins/tmdb",
       "description": "TMDB 推荐列表与影视元数据只读适配器",
       "content_types": [
@@ -36,7 +36,8 @@
       "capabilities": [
         "recommendation",
         "image_request",
-        "metadata_search"
+        "metadata_search",
+        "host_http"
       ]
     },
     {
