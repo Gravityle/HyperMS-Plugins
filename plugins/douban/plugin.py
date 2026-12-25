@@ -15,7 +15,7 @@ from hms.sdk.v1.errors import AppError
 
 SOURCE_NAMES = {"douban-tv": "豆瓣热门剧集", "douban-movie": "豆瓣热门电影"}
 BASE_URL = "https://m.douban.com/rexxar/api/v2/subject/recent_hot/"
-SEARCH_URL = "https://movie.douban.com/j/subject_suggest"
+SEARCH_URL = "https://m.douban.com/rexxar/api/v2/search/movie"
 PAGE_SIZE = 20
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 HEADERS = {
@@ -144,35 +144,31 @@ class DoubanDiscoveryProvider:
         if len(cleaned) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
             raise AppError("搜索关键词格式无效", 400)
         page = max(1, int(page or 1))
-        if page > 1:
-            return {
-                "source_key": key,
-                "source_name": SOURCE_NAMES[key],
-                "page": page,
-                "total": 0,
-                "has_more": False,
-                "items": [],
-            }
         filters = dict(filters or {})
         media_filter = str(filters.get("media_type") or "").strip().lower()
         if media_filter not in {"", "all", "movie", "tv"}:
             media_filter = ""
+        start = (page - 1) * PAGE_SIZE
+        params = {"q": cleaned, "start": start, "count": PAGE_SIZE}
         if self._client is None:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=15.0) as client:
-                rows = self._request_suggest(client, cleaned)
+                payload = self._request_search(client, params)
         else:
-            rows = self._request_suggest(self._client, cleaned)
+            payload = self._request_search(self._client, params)
+        rows = payload.get("items") or []
+        total = _number(payload.get("total"), integer=True)
+        if total is None or total < 0:
+            total = len(rows) if page == 1 else max(start + len(rows), 0)
+        has_more = (start + len(rows)) < total if rows else False
         items = []
-        for raw in rows:
-            if not isinstance(raw, dict):
+        for entry in rows:
+            if not isinstance(entry, dict):
                 continue
-            item_type = str(raw.get("type") or "").strip().lower()
-            if item_type not in {"movie", "tv"}:
+            target = entry.get("target") if entry.get("layout") == "subject" and isinstance(entry.get("target"), dict) else None
+            if target is None:
                 continue
-            if media_filter in {"movie", "tv"} and item_type != media_filter:
-                continue
-            external_id = raw.get("id")
-            title = raw.get("title")
+            external_id = target.get("id")
+            title = target.get("title")
             if (
                 isinstance(external_id, bool)
                 or not isinstance(external_id, (str, int))
@@ -181,39 +177,63 @@ class DoubanDiscoveryProvider:
                 or not title.strip()
             ):
                 continue
-            sub_title = raw.get("sub_title")
-            original_title = sub_title.strip() if isinstance(sub_title, str) else ""
-            year_raw = str(raw.get("year") or "").strip()
+            uri = str(target.get("uri") or "").strip().lower()
+            item_type = "tv" if "/tv/" in uri else "movie"
+            if media_filter in {"movie", "tv"} and item_type != media_filter:
+                continue
+            raw_cover = str(target.get("cover_url") or "").strip()
+            poster_match = re.search(r"/public/(p[0-9]+\.(?:jpg|jpeg|png|webp))", raw_cover)
+            if poster_match:
+                poster_url = f"https://img3.doubanio.com/view/photo/m_ratio_poster/public/{poster_match.group(1)}"
+            else:
+                poster_url = _image_url(raw_cover.split("?", 1)[0])
+            subtitle = str(target.get("card_subtitle") or "").strip()
+            parts = [part.strip() for part in subtitle.split("/") if part.strip()]
+            genres: list[str] = []
+            for value in parts[1:2]:
+                if re.search(r"\d", value):
+                    continue
+                for genre in value.split():
+                    if genre not in genres:
+                        genres.append(genre)
+            year_raw = str(target.get("year") or "").strip()
             year = int(year_raw) if re.fullmatch(r"(19|20)\d{2}", year_raw) else None
+            rating_val = target.get("rating")
+            if isinstance(rating_val, dict):
+                rating_val = rating_val.get("value")
+            rating = _number(rating_val)
+            if rating is not None and rating <= 0:
+                rating = None
             items.append({
                 "source_key": key,
                 "external_id": str(external_id).strip(),
                 "tmdb_id": "",
                 "title": title.strip(),
                 "media_type": item_type,
-                "poster_url": _image_url(raw.get("img") or ""),
-                "original_title": original_title,
+                "poster_url": poster_url,
+                "original_title": "",
                 "year": year,
-                "rating": None,
-                "overview": "",
-                "genres": [],
+                "rating": rating,
+                "overview": subtitle,
+                "genres": genres[:5],
             })
         return {
             "source_key": key,
             "source_name": SOURCE_NAMES[key],
-            "page": 1,
-            "total": len(items),
-            "has_more": False,
+            "page": page,
+            "total": total,
+            "has_more": has_more,
             "items": items,
         }
 
     @staticmethod
-    def _request_suggest(client: httpx.Client, keyword: str) -> list:
+    def _request_search(client: httpx.Client, params: dict) -> dict:
+        headers = {**HEADERS, "Referer": "https://m.douban.com/search/"}
         with client.stream(
             "GET",
             SEARCH_URL,
-            params={"q": keyword},
-            headers=HEADERS,
+            params=params,
+            headers=headers,
             timeout=15.0,
             follow_redirects=False,
         ) as response:
@@ -230,9 +250,9 @@ class DoubanDiscoveryProvider:
                 payload = json.loads(content)
             except (ValueError, UnicodeError, RecursionError):
                 raise DiscoveryResponseError("Invalid discovery JSON") from None
-        if not isinstance(payload, list):
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             raise DiscoveryResponseError("Invalid discovery search items")
-        return payload[:50]
+        return payload
 
     def _page(self, client: httpx.Client, query: str, params: dict, page: int) -> dict:
         payload = self._request(client, query, params)
@@ -373,7 +393,7 @@ class DoubanPlugin:
     id = "douban"
     name = "豆瓣"
     kind = "poster_source"
-    version = "1.0.1"
+    version = "1.0.2"
     type_contract_version = 1
     sdk_version = 1
     content_types = ("video",)

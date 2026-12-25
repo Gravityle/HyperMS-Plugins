@@ -10,7 +10,7 @@
       "id": "douban",
       "name": "豆瓣",
       "kind": "poster_source",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "path": "plugins/douban",
       "description": "豆瓣热门电影、剧集、综艺与片单推荐来源",
       "content_types": [
