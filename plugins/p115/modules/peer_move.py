@@ -533,6 +533,7 @@ class P115PeerMoveAdapter(P115GatewayAdapter):
         if not new_id or (old_id and new_id == old_id):
             return self._unverified_receipt(parent_id=parent_id, name=final_name, size_bytes=size_bytes, sha1=sha1)
 
+        cleanup_pending = False
         if is_overwrite:
             if not verified_via_file_info:
                 try:
@@ -572,15 +573,24 @@ class P115PeerMoveAdapter(P115GatewayAdapter):
             except Exception as exc:
                 if getattr(exc, 'error_type', '') == 'TaskCancelled':
                     raise
+                rollback_ok = True
                 try:
                     await organize.batch_rename({old_id: name}, current_names={old_id: backup_name})
                 except Exception:
-                    pass
-                return {
+                    rollback_ok = False
+                receipt = {
                     'status': 'failed', 'mode': 'failed', 'reason': 'overwrite_rename_failed',
-                    'message': '新文件重命名失败，已尝试恢复原文件', 'file_id': '',
+                    'message': (
+                        '新文件重命名失败，已尝试恢复原文件'
+                        if rollback_ok
+                        else '新文件重命名失败，且恢复原文件失败，请人工核对目标目录'
+                    ),
+                    'file_id': '',
                     'parent_id': parent_id, 'name': name, 'size_bytes': size_bytes, 'sha1': sha1,
                 }
+                if not rollback_ok:
+                    receipt['outcome_unknown'] = True
+                return receipt
             checkpoint()
             try:
                 after_info = await self._file_info(new_id)
@@ -598,15 +608,20 @@ class P115PeerMoveAdapter(P115GatewayAdapter):
                 sha1=sha1,
                 is_overwrite=True,
             ):
+                rollback_ok = True
                 try:
                     await organize.batch_rename({new_id: upload_name}, current_names={new_id: name})
                 except Exception:
-                    pass
+                    rollback_ok = False
                 try:
                     await organize.batch_rename({old_id: name}, current_names={old_id: backup_name})
                 except Exception:
-                    pass
-                return self._unverified_receipt(parent_id=parent_id, name=name, size_bytes=size_bytes, sha1=sha1)
+                    rollback_ok = False
+                receipt = self._unverified_receipt(parent_id=parent_id, name=name, size_bytes=size_bytes, sha1=sha1)
+                if not rollback_ok:
+                    receipt['outcome_unknown'] = True
+                    receipt['message'] = '新上传文件未通过核验，且回滚原文件失败，请人工核对目标目录'
+                return receipt
             info = after_info
             checkpoint()
             try:
@@ -614,9 +629,10 @@ class P115PeerMoveAdapter(P115GatewayAdapter):
             except Exception as exc:
                 if getattr(exc, 'error_type', '') == 'TaskCancelled':
                     raise
+                cleanup_pending = True
 
         verified_size = info['size_bytes'] if type(info.get('size_bytes')) is int else size_bytes
-        return {
+        result = {
             'status': 'succeeded',
             'mode': mode,
             'file_id': new_id,
@@ -626,6 +642,10 @@ class P115PeerMoveAdapter(P115GatewayAdapter):
             'sha1': str(info.get('sha1') or sha1).upper(),
             'pickcode': str(info.get('pickcode') or ''),
         }
+        if cleanup_pending:
+            result['cleanup_pending'] = True
+            result['cleanup_warning'] = f'旧文件（{old_id}）清理失败，请手动删除备份文件'
+        return result
 
     async def move_file(self, *, target, parent_id, download, challenge, checkpoint):
         target = {**target, 'sha1': str(target.get('checksums', {}).get('sha1') or '').upper()}

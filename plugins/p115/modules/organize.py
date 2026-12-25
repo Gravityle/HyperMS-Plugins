@@ -188,15 +188,16 @@ def _parse_outcome(content: bytes, *, allow_folder_exists: bool = False) -> dict
         if any(phrase in lowered for phrase in _AUTH_PHRASES):
             raise OrganizeCookieExpired()
 
+    state = payload.get("state")
     if allow_folder_exists:
         if any(code in _FOLDER_EXISTS_CODES for code in codes):
             raise _FolderAlreadyExists()
-        for msg in messages:
-            lowered = msg.casefold()
-            if any(phrase in lowered for phrase in _FOLDER_EXISTS_PHRASES):
-                raise _FolderAlreadyExists()
+        if state is False:
+            for msg in messages:
+                lowered = msg.casefold()
+                if any(phrase in lowered for phrase in _FOLDER_EXISTS_PHRASES):
+                    raise _FolderAlreadyExists()
 
-    state = payload.get("state")
     if (state is True or (type(state) is int and state == 1)) and all(code == 0 for code in codes):
         return payload
     if state is False and (not codes or all(code != 0 for code in codes)):
@@ -218,6 +219,7 @@ class P115OrganizeAdapter:
         self._client = client
         self._owned = False
         self._read_adapter = read_adapter
+        self._last_browse_meta: dict[str, Any] | None = None
 
     async def __aenter__(self) -> P115OrganizeAdapter:
         if self._client is None:
@@ -252,12 +254,18 @@ class P115OrganizeAdapter:
     async def _browse_dir(self, parent_cid: str) -> list[Any]:
         cid = _text(parent_cid, _CID_PATTERN)
         if self._read_adapter is not None:
-            return list(await self._read_adapter.browse(cid))
+            nodes = list(await self._read_adapter.browse(cid))
+            meta = getattr(self._read_adapter, "last_browse_meta", None)
+            self._last_browse_meta = dict(meta) if isinstance(meta, dict) else None
+            return nodes
         if self._client is None:
             raise OrganizeInputError()
         reader = P115ReadAdapter(self._cookie, client=self._client)
         try:
-            return list(await reader.browse(cid))
+            nodes = list(await reader.browse(cid))
+            meta = getattr(reader, "last_browse_meta", None)
+            self._last_browse_meta = dict(meta) if isinstance(meta, dict) else None
+            return nodes
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -275,6 +283,8 @@ class P115OrganizeAdapter:
                 file_id = node.get("file_id")
             if bool(is_dir) and name == folder_name and isinstance(file_id, str) and re.fullmatch(_FID_PATTERN, file_id):
                 return file_id
+        if isinstance(self._last_browse_meta, dict) and bool(self._last_browse_meta.get("truncated")):
+            raise OrganizeUncertain()
         return None
 
     async def _create_folder_detail(self, parent_cid: str, folder_name: str) -> tuple[str, bool]:
@@ -296,15 +306,11 @@ class P115OrganizeAdapter:
         created_cid = (
             _extract_id(payload, ("cid", "file_id", "category_id"))
             or _extract_id(data_obj, ("cid", "file_id", "category_id"))
-            or _extract_id(data_obj, ("aid",))
         )
         if created_cid is None:
             browsed_cid = await self._find_existing_folder_cid(pid, sanitized)
             if browsed_cid is not None:
                 return browsed_cid, True
-            aid_cid = _extract_id(payload, ("aid",))
-            if aid_cid is not None:
-                return aid_cid, True
             raise OrganizeUncertain()
         return created_cid, True
 

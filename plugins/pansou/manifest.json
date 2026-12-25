@@ -5,7 +5,7 @@
     "id": "pansou",
     "name": "盘搜",
     "kind": "resource_source",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "type_contract_version": 1,
     "sdk_version": 1,
     "content_types": [
@@ -70,6 +70,7 @@
         "configured": false,
         "pagination": "none",
         "supports_cloud_types": true,
+        "drop_unrecognized_noise": true,
         "default_limit": 50,
         "max_limit": 300
       }

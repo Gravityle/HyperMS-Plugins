@@ -403,14 +403,24 @@ class P115CloudShareAdapter(p115._ClientOwner):
                         update_form["is_custom_code"] = 1
                     elif returned_code:
                         update_form["receive_code"] = returned_code
-                    update_payload = await _send_115_json(
-                        client,
-                        SHARE_UPDATE_ENDPOINT,
-                        cookie=self._cookie,
-                        data=update_form,
-                    )
-                    if not _state_ok(update_payload):
-                        raise _external_error("115 分享已生成，但应用有效期或访问码失败")
+                    try:
+                        update_payload = await _send_115_json(
+                            client,
+                            SHARE_UPDATE_ENDPOINT,
+                            cookie=self._cookie,
+                            data=update_form,
+                        )
+                        if not _state_ok(update_payload):
+                            raise _external_error("115 分享已生成，但应用有效期或访问码失败")
+                    except AppError as exc:
+                        exc.created_share_id = share_code
+                        exc.outcome_unknown = True
+                        raise
+                    except (httpx.HTTPError, ValueError, UnicodeError, RecursionError, TimeoutError):
+                        err = _external_error("115 分享已生成，但应用有效期或访问码结果未知")
+                        err.created_share_id = share_code
+                        err.outcome_unknown = True
+                        raise err from None
                     update_data = update_payload.get("data")
                     if checked_code is None and isinstance(update_data, dict):
                         maybe_code = str(update_data.get("receive_code") or "").strip()

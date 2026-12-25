@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -13,6 +13,7 @@ import json
 import mimetypes
 import re
 import secrets
+import threading
 import time
 from typing import Any, Callable
 import unicodedata
@@ -1705,6 +1706,94 @@ class QuarkTransferAdapter(_ClientOwner):
             await self._execute_save_and_poll(owner._client, post_data)
 
 
+def _merge_cookie_str(base_cookie: str, set_cookie_headers: list[str]) -> str:
+    if not set_cookie_headers:
+        return base_cookie
+    jar: dict[str, str] = {}
+    order: list[str] = []
+    for part in str(base_cookie or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                if k not in jar:
+                    order.append(k)
+                jar[k] = v.strip()
+    for sc in set_cookie_headers:
+        kv = sc.split(";", 1)[0]
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            k = k.strip()
+            if k:
+                if k not in jar:
+                    order.append(k)
+                jar[k] = v.strip()
+    return "; ".join(f"{k}={jar[k]}" for k in order if jar.get(k) is not None)
+
+
+_QUARK_PUUS_REFRESH_TTL_SECONDS = 1800
+_QUARK_PUUS_REFRESH_CACHE_MAX = 512
+_QUARK_PUUS_REFRESHED_AT: OrderedDict[str, float] = OrderedDict()
+
+
+def _quark_cookie_digest(cookie: str) -> str:
+    return hashlib.sha256(cookie.strip().encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _mark_quark_puus_refreshed(cookie: str, *, now: float | None = None) -> None:
+    cleaned = str(cookie or "").strip()
+    if not cleaned:
+        return
+    ts = time.time() if now is None else now
+    _set_bounded_cache(_QUARK_PUUS_REFRESHED_AT, _quark_cookie_digest(cleaned), ts, _QUARK_PUUS_REFRESH_CACHE_MAX)
+
+
+def _quark_needs_cookie_refresh(cookie: str, *, now: float | None = None) -> bool:
+    cleaned = str(cookie or "").strip()
+    if not cleaned or "__puus=" not in cleaned:
+        return False
+    ts = time.time() if now is None else now
+    last_ts = _QUARK_PUUS_REFRESHED_AT.get(_quark_cookie_digest(cleaned))
+    if last_ts is None:
+        return True
+    return (ts - last_ts) >= _QUARK_PUUS_REFRESH_TTL_SECONDS
+
+
+async def _refresh_quark_puus_cookie(client: httpx.AsyncClient, cookie: str) -> tuple[str, bool]:
+    if not cookie or not cookie.strip():
+        return cookie, False
+    try:
+        resp = await client.get(
+            "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true&_ch=home",
+            headers={
+                "Cookie": cookie,
+                "User-Agent": QUARK_PC_USER_AGENT,
+                "Referer": "https://pan.quark.cn/",
+            },
+        )
+        if resp.status_code >= 400:
+            return cookie, False
+        set_cookies = resp.headers.get_list("set-cookie")
+        merged = _merge_cookie_str(cookie, set_cookies) if set_cookies else cookie
+        _mark_quark_puus_refreshed(merged)
+        return merged, True
+    except Exception:
+        return cookie, False
+
+
+async def refresh_quark_cookie(raw_cookie: str, *, transport: httpx.AsyncBaseTransport | None = None) -> str | None:
+    cleaned = str(raw_cookie or "").strip()
+    if not cleaned or "__puus=" not in cleaned:
+        return None
+    async with httpx.AsyncClient(
+        timeout=REQUEST_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        transport=transport,
+    ) as client:
+        merged, ok = await _refresh_quark_puus_cookie(client, cleaned)
+        return merged if ok else None
+
+
 class QuarkFileResourceAdapter(QuarkReadAdapter):
     """Adapter for obtaining direct playback/download URLs for owned files."""
 
@@ -1748,6 +1837,9 @@ class QuarkFileResourceAdapter(QuarkReadAdapter):
         ua = playback_user_agent(user_agent) if user_agent else QUARK_PC_USER_AGENT
         async with self as owner:
             assert owner._client is not None
+            fresh_cookie, _refreshed = await _refresh_quark_puus_cookie(owner._client, self._cookie)
+            if fresh_cookie != self._cookie:
+                self._cookie = fresh_cookie
             resp = await owner._client.post(
                 "https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc",
                 json={"fids": [raw_fid]},
@@ -1802,6 +1894,7 @@ async def _resolve_quark_share_resource(
     owner = _ClientOwner(client, transport=transport)
     async with owner:
         assert owner._client is not None
+        fresh_cookie, _refreshed = await _refresh_quark_puus_cookie(owner._client, cookie)
         stoken = await share_reader._get_stoken(owner._client, share_code, receive_code)
         fid_token = QuarkShareReader._fid_token_cache.get(raw_fid, "")
         if not fid_token:
@@ -1828,7 +1921,7 @@ async def _resolve_quark_share_resource(
                 "fid_token_list": [fid_token] if fid_token else [],
             },
             headers={
-                "Cookie": cookie,
+                "Cookie": fresh_cookie,
                 "User-Agent": QUARK_PC_USER_AGENT,
                 "Referer": "https://pan.quark.cn/",
             },
@@ -3495,11 +3588,716 @@ class QuarkPeerMoveAdapter(QuarkReadAdapter):
         return receipt
 
 
+# ---------------------------------------------------------------------------
+# QuarkTV direct playback OAuth, token refresh, and share staging
+# ---------------------------------------------------------------------------
+
+QUARK_TV_API_BASE = "https://open-api-drive.quark.cn"
+QUARK_TV_TOKEN_URL = "https://api.extscreen.com/quarkdrive/token"
+QUARK_TV_CLIENT_ID = "d3194e61504e493eb6222857bccfed94"
+QUARK_TV_SIGN_KEY = "kw2dvtd7p4t3pjl2d9ed9yc8yej8kw2d"
+QUARK_TV_APP_VER = "1.8.2.2"
+QUARK_TV_CHANNEL = "GENERAL"
+QUARK_TV_USER_AGENT = (
+    "Mozilla/5.0 (Linux; U; Android 13; zh-cn; M2004J7AC Build/UKQ1.231108.001) "
+    "AppleWebKit/533.1 (KHTML, like Gecko) Mobile Safari/533.1"
+)
+
+_QUARK_TV_PENDING_QR_TTL_SECONDS = 180
+_QUARK_TV_PENDING_QR_MAX_SIZE = 64
+_QUARK_TV_STAGED_FID_TTL_SECONDS = 1800
+_QUARK_TV_STAGED_FID_MAX_SIZE = 512
+_QUARK_TV_CACHE_DIR_NAME = "HMS播放缓存"
+_QUARK_TV_CACHE_DIR_MAX_SIZE = 64
+_QUARK_TV_TOKEN_REFRESH_MARGIN_SECONDS = 300
+_QUARK_TV_SHARE_BFS_MAX_DEPTH = 3
+_QUARK_TV_SHARE_BFS_MAX_DIRS = 50
+_QUARK_TV_LIST_MAX_PAGES = 20
+_QUARK_TV_LIST_PAGE_SIZE = 100
+_QUARK_TV_TASK_POLL_MAX_ATTEMPTS = 20
+_QUARK_TV_TASK_POLL_INTERVAL_SECONDS = 0.25
+_QUARK_TV_HEX_FID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+
+_QUARK_TV_STATE_LOCK = threading.Lock()
+_QUARK_TV_PENDING_QR_BY_ACCOUNT: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_QUARK_TV_STAGED_FID_CACHE: OrderedDict[tuple[str, str, str], tuple[str, float]] = OrderedDict()
+_QUARK_TV_CACHE_DIR_BY_ACCOUNT: OrderedDict[str, str] = OrderedDict()
+
+
+def _quark_tv_sign_headers(method: str, pathname: str, device_id: str) -> tuple[dict[str, str], str]:
+    ts = str(int(time.time() * 1000))
+    req_id = hashlib.md5((device_id + ts).encode("utf-8")).hexdigest()
+    token_raw = f"{method}&{pathname}&{ts}&{QUARK_TV_SIGN_KEY}"
+    x_pan_token = hashlib.sha256(token_raw.encode("utf-8")).hexdigest()
+    headers = {
+        "User-Agent": QUARK_TV_USER_AGENT,
+        "Accept": "application/json",
+        "x-pan-tm": ts,
+        "x-pan-token": x_pan_token,
+        "x-pan-client-id": QUARK_TV_CLIENT_ID,
+    }
+    return headers, req_id
+
+
+def _quark_tv_base_params(device_id: str, req_id: str) -> dict[str, str]:
+    return {
+        "req_id": req_id,
+        "app_ver": QUARK_TV_APP_VER,
+        "device_id": device_id,
+        "device_brand": "Xiaomi",
+        "platform": "tv",
+        "device_name": "M2004J7AC",
+        "device_model": "M2004J7AC",
+        "build_device": "M2004J7AC",
+        "build_product": "M2004J7AC",
+        "device_gpu": "Adreno (TM) 550",
+        "activity_rect": "{}",
+        "channel": QUARK_TV_CHANNEL,
+    }
+
+
+def _quark_tv_decode_fid(file_id: str) -> str:
+    cleaned = str(file_id or "").strip()
+    if not cleaned:
+        return ""
+    if _QUARK_TV_HEX_FID_RE.fullmatch(cleaned):
+        return cleaned.lower()
+    try:
+        decoded = str(global_numeric_mapper.from_numeric_id(cleaned) or "").strip()
+        return decoded.lower() if _QUARK_TV_HEX_FID_RE.fullmatch(decoded) else ""
+    except Exception:
+        return ""
+
+
+def _quark_tv_envelope_ok(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return False
+    code = body.get("code")
+    status = body.get("status")
+    return code in (None, 0, 200) and status in (None, 0, 200)
+
+
+def _quark_tv_extract_expires_at(raw_expires_in: Any) -> int:
+    if isinstance(raw_expires_in, bool):
+        return 0
+    try:
+        ttl = int(raw_expires_in or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(time.time()) + ttl if ttl > 0 else 0
+
+
+async def _quark_tv_exchange_token(
+    client: httpx.AsyncClient,
+    *,
+    device_id: str,
+    code: str = "",
+    refresh_token: str = "",
+) -> dict[str, Any] | None:
+    ts = str(int(time.time() * 1000))
+    req_id = hashlib.md5((device_id + ts).encode("utf-8")).hexdigest()
+    payload = _quark_tv_base_params(device_id, req_id)
+    if code:
+        payload["code"] = code
+    elif refresh_token:
+        payload["refresh_token"] = refresh_token
+    else:
+        return None
+    try:
+        resp = await client.post(
+            QUARK_TV_TOKEN_URL,
+            json=payload,
+            headers={
+                "User-Agent": QUARK_TV_USER_AGENT,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+    except httpx.HTTPError:
+        return None
+    if resp.is_error:
+        return None
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not _quark_tv_envelope_ok(body):
+        return None
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    access_token = str(data.get("access_token") or "").strip()
+    new_refresh = str(data.get("refresh_token") or "").strip() or (refresh_token.strip() if refresh_token else "")
+    if not access_token or not new_refresh:
+        return None
+    return {
+        "device_id": device_id,
+        "access_token": access_token,
+        "refresh_token": new_refresh,
+        "expires_at": _quark_tv_extract_expires_at(data.get("expires_in")),
+    }
+
+
+def _quark_tv_prune_pending_locked(now_mono: float) -> None:
+    expired = [
+        key for key, entry in _QUARK_TV_PENDING_QR_BY_ACCOUNT.items()
+        if float(entry.get("expires_at") or 0) <= now_mono
+    ]
+    for key in expired:
+        _QUARK_TV_PENDING_QR_BY_ACCOUNT.pop(key, None)
+
+
+def _quark_tv_get_staged_fid(key: tuple[str, str, str]) -> str:
+    now_mono = time.monotonic()
+    with _QUARK_TV_STATE_LOCK:
+        entry = _QUARK_TV_STAGED_FID_CACHE.get(key)
+        if not entry:
+            return ""
+        fid, exp = entry
+        if exp <= now_mono or not _QUARK_TV_HEX_FID_RE.fullmatch(fid):
+            _QUARK_TV_STAGED_FID_CACHE.pop(key, None)
+            return ""
+        _QUARK_TV_STAGED_FID_CACHE.move_to_end(key)
+        return fid
+
+
+def _quark_tv_set_staged_fid(key: tuple[str, str, str], fid: str) -> None:
+    cleaned = str(fid or "").strip().lower()
+    if not _QUARK_TV_HEX_FID_RE.fullmatch(cleaned):
+        return
+    with _QUARK_TV_STATE_LOCK:
+        _set_bounded_cache(
+            _QUARK_TV_STAGED_FID_CACHE,
+            key,
+            (cleaned, time.monotonic() + _QUARK_TV_STAGED_FID_TTL_SECONDS),
+            _QUARK_TV_STAGED_FID_MAX_SIZE,
+        )
+
+
+def _quark_tv_pop_staged_fid(key: tuple[str, str, str]) -> None:
+    with _QUARK_TV_STATE_LOCK:
+        _QUARK_TV_STAGED_FID_CACHE.pop(key, None)
+
+
+def _quark_tv_web_headers(cookie: str) -> dict[str, str]:
+    return {
+        "Cookie": cookie,
+        "User-Agent": QUARK_PC_USER_AGENT,
+        "Referer": "https://pan.quark.cn/",
+        "Origin": "https://pan.quark.cn",
+        "Accept": "application/json",
+    }
+
+
+def _quark_tv_is_dir(item: dict[str, Any]) -> bool:
+    return bool(item.get("file_type") == 0 or item.get("dir") is True)
+
+
+async def _quark_tv_list_owned_dir(
+    client: httpx.AsyncClient,
+    cookie: str,
+    pdir_fid: str,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    items_out: list[dict[str, Any]] = []
+    seen_fids: set[str] = set()
+    cur_cookie = cookie
+    for page in range(1, _QUARK_TV_LIST_MAX_PAGES + 1):
+        try:
+            resp = await client.get(
+                "https://drive-pc.quark.cn/1/clouddrive/file/sort",
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "pdir_fid": pdir_fid,
+                    "_page": page,
+                    "_size": _QUARK_TV_LIST_PAGE_SIZE,
+                    "_fetch_total": 1,
+                    "_fetch_sub_dirs": 0,
+                },
+                headers=_quark_tv_web_headers(cur_cookie),
+            )
+        except httpx.HTTPError:
+            return None, cur_cookie
+        cur_cookie = _merge_cookie_str(cur_cookie, resp.headers.get_list("set-cookie"))
+        if resp.is_error:
+            return None, cur_cookie
+        try:
+            body = resp.json()
+        except ValueError:
+            return None, cur_cookie
+        if not _quark_tv_envelope_ok(body):
+            return None, cur_cookie
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        page_items = data.get("list")
+        if not isinstance(page_items, list):
+            return items_out, cur_cookie
+        for it in page_items:
+            if not isinstance(it, dict):
+                continue
+            fid = str(it.get("fid") or "").strip().lower()
+            if fid and fid in seen_fids:
+                continue
+            if fid:
+                seen_fids.add(fid)
+            items_out.append(it)
+        total = _extract_quark_total(body, data)
+        if not page_items or len(page_items) < _QUARK_TV_LIST_PAGE_SIZE:
+            break
+        if total is not None and len(items_out) >= total:
+            break
+    return items_out, cur_cookie
+
+
+async def _quark_tv_ensure_cache_dir(
+    client: httpx.AsyncClient,
+    account_id: str,
+    cookie: str,
+    *,
+    bypass_cache: bool = False,
+) -> tuple[str, str]:
+    cur_cookie = cookie
+    if not bypass_cache:
+        with _QUARK_TV_STATE_LOCK:
+            cached_dir = _QUARK_TV_CACHE_DIR_BY_ACCOUNT.get(account_id, "")
+            if cached_dir and _QUARK_TV_HEX_FID_RE.fullmatch(cached_dir):
+                _QUARK_TV_CACHE_DIR_BY_ACCOUNT.move_to_end(account_id)
+                return cached_dir, cur_cookie
+
+    root_items, cur_cookie = await _quark_tv_list_owned_dir(client, cur_cookie, "0")
+    if root_items is not None:
+        for it in root_items:
+            if _quark_tv_is_dir(it) and str(it.get("file_name") or "") == _QUARK_TV_CACHE_DIR_NAME:
+                fid = str(it.get("fid") or "").strip().lower()
+                if _QUARK_TV_HEX_FID_RE.fullmatch(fid):
+                    with _QUARK_TV_STATE_LOCK:
+                        _set_bounded_cache(_QUARK_TV_CACHE_DIR_BY_ACCOUNT, account_id, fid, _QUARK_TV_CACHE_DIR_MAX_SIZE)
+                    return fid, cur_cookie
+
+    try:
+        resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/file?pr=ucpro&fr=pc",
+            json={
+                "pdir_fid": "0",
+                "file_name": _QUARK_TV_CACHE_DIR_NAME,
+                "dir_path": "",
+                "dir_init_lock": False,
+            },
+            headers=_quark_tv_web_headers(cur_cookie),
+        )
+    except httpx.HTTPError:
+        return "", cur_cookie
+    cur_cookie = _merge_cookie_str(cur_cookie, resp.headers.get_list("set-cookie"))
+    if resp.is_error:
+        return "", cur_cookie
+    try:
+        body = resp.json()
+    except ValueError:
+        return "", cur_cookie
+    if not _quark_tv_envelope_ok(body):
+        return "", cur_cookie
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    fid = str(data.get("fid") or "").strip().lower()
+    if not _QUARK_TV_HEX_FID_RE.fullmatch(fid):
+        return "", cur_cookie
+    with _QUARK_TV_STATE_LOCK:
+        _set_bounded_cache(_QUARK_TV_CACHE_DIR_BY_ACCOUNT, account_id, fid, _QUARK_TV_CACHE_DIR_MAX_SIZE)
+    return fid, cur_cookie
+
+
+def _quark_tv_match_cached_file(items: list[dict[str, Any]], file_name: str, size_bytes: int) -> str:
+    if not file_name:
+        return ""
+    target_size = max(0, int(size_bytes or 0))
+    for it in items:
+        if _quark_tv_is_dir(it):
+            continue
+        if str(it.get("file_name") or "") != file_name:
+            continue
+        if target_size > 0 and _quark_share_to_int(it.get("size"), default=0) != target_size:
+            continue
+        fid = str(it.get("fid") or "").strip().lower()
+        if _QUARK_TV_HEX_FID_RE.fullmatch(fid):
+            return fid
+    return ""
+
+
+def _quark_tv_extract_saved_fid(data: dict[str, Any]) -> str:
+    save_as = data.get("save_as")
+    if not isinstance(save_as, dict):
+        return ""
+    top_fids = save_as.get("save_as_top_fids")
+    if not isinstance(top_fids, list):
+        return ""
+    for candidate in top_fids:
+        fid = str(candidate or "").strip().lower()
+        if _QUARK_TV_HEX_FID_RE.fullmatch(fid):
+            return fid
+    return ""
+
+
+async def _quark_tv_find_share_file(
+    client: httpx.AsyncClient,
+    cookie: str,
+    *,
+    share_code: str,
+    stoken: str,
+    raw_fid: str,
+    file_name: str,
+    size_bytes: int,
+) -> tuple[str, str, str, str]:
+    """BFS share directories (max 3 levels) returning (fid, pdir_fid, fid_token, cookie)."""
+    cur_cookie = cookie
+    queue: deque[tuple[str, int]] = deque([("0", 0)])
+    visited: set[str] = set()
+    target_size = max(0, int(size_bytes or 0))
+    fallback: tuple[str, str, str] | None = None
+
+    while queue and len(visited) < _QUARK_TV_SHARE_BFS_MAX_DIRS:
+        pdir_fid, depth = queue.popleft()
+        if pdir_fid in visited:
+            continue
+        visited.add(pdir_fid)
+        for page in range(1, _QUARK_TV_LIST_MAX_PAGES + 1):
+            try:
+                resp = await client.get(
+                    "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail",
+                    params={
+                        "pr": "ucpro",
+                        "fr": "pc",
+                        "pwd_id": share_code,
+                        "stoken": stoken,
+                        "pdir_fid": pdir_fid,
+                        "_page": page,
+                        "_size": _QUARK_TV_LIST_PAGE_SIZE,
+                    },
+                    headers=_quark_tv_web_headers(cur_cookie),
+                )
+            except httpx.HTTPError:
+                return "", "", "", cur_cookie
+            cur_cookie = _merge_cookie_str(cur_cookie, resp.headers.get_list("set-cookie"))
+            if resp.is_error:
+                break
+            try:
+                body = resp.json()
+            except ValueError:
+                break
+            if not _quark_tv_envelope_ok(body):
+                break
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            items = data.get("list")
+            if not isinstance(items, list) or not items:
+                break
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                it_fid = str(it.get("fid") or "").strip().lower()
+                if not it_fid:
+                    continue
+                if _quark_tv_is_dir(it):
+                    if depth < _QUARK_TV_SHARE_BFS_MAX_DEPTH and it_fid not in visited:
+                        queue.append((it_fid, depth + 1))
+                    continue
+                it_token = str(it.get("share_fid_token") or "")
+                if raw_fid and it_fid == raw_fid and _QUARK_TV_HEX_FID_RE.fullmatch(it_fid):
+                    return it_fid, pdir_fid, it_token, cur_cookie
+                if (
+                    fallback is None
+                    and file_name
+                    and str(it.get("file_name") or "") == file_name
+                    and (target_size <= 0 or _quark_share_to_int(it.get("size"), default=0) == target_size)
+                    and _QUARK_TV_HEX_FID_RE.fullmatch(it_fid)
+                ):
+                    if not raw_fid:
+                        return it_fid, pdir_fid, it_token, cur_cookie
+                    fallback = (it_fid, pdir_fid, it_token)
+            total = _extract_quark_total(body, data)
+            if len(items) < _QUARK_TV_LIST_PAGE_SIZE or (total is not None and page * _QUARK_TV_LIST_PAGE_SIZE >= total):
+                break
+
+    if fallback is not None:
+        return fallback[0], fallback[1], fallback[2], cur_cookie
+    return "", "", "", cur_cookie
+
+
+async def _quark_tv_stage_share_file(
+    client: httpx.AsyncClient,
+    *,
+    account_id: str,
+    web_cookie: str,
+    share_code: str,
+    receive_code: str,
+    raw_fid: str,
+    file_name: str,
+    size_bytes: int,
+) -> str:
+    if not web_cookie or not web_cookie.strip() or not share_code:
+        return ""
+    cur_cookie, _refreshed = await _refresh_quark_puus_cookie(client, web_cookie.strip())
+    cache_dir_fid = ""
+    cache_items: list[dict[str, Any]] | None = None
+    for attempt in range(2):
+        cache_dir_fid, cur_cookie = await _quark_tv_ensure_cache_dir(
+            client,
+            account_id,
+            cur_cookie,
+            bypass_cache=(attempt > 0),
+        )
+        if not cache_dir_fid:
+            return ""
+        cache_items, cur_cookie = await _quark_tv_list_owned_dir(client, cur_cookie, cache_dir_fid)
+        if cache_items is not None:
+            break
+        with _QUARK_TV_STATE_LOCK:
+            _QUARK_TV_CACHE_DIR_BY_ACCOUNT.pop(account_id, None)
+    if cache_items is None:
+        return ""
+
+    existing_fid = _quark_tv_match_cached_file(cache_items, file_name, size_bytes)
+    if existing_fid:
+        return existing_fid
+
+    try:
+        tok_resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc",
+            json={"pwd_id": share_code, "passcode": receive_code or ""},
+            headers=_quark_tv_web_headers(cur_cookie),
+        )
+    except httpx.HTTPError:
+        return ""
+    cur_cookie = _merge_cookie_str(cur_cookie, tok_resp.headers.get_list("set-cookie"))
+    if tok_resp.is_error:
+        return ""
+    try:
+        tok_body = tok_resp.json()
+    except ValueError:
+        return ""
+    if not _quark_tv_envelope_ok(tok_body):
+        return ""
+    stoken = str(((tok_body.get("data") if isinstance(tok_body.get("data"), dict) else {}) or {}).get("stoken") or "")
+    if not stoken:
+        return ""
+
+    target_fid, target_pdir, target_token, cur_cookie = await _quark_tv_find_share_file(
+        client,
+        cur_cookie,
+        share_code=share_code,
+        stoken=stoken,
+        raw_fid=raw_fid,
+        file_name=file_name,
+        size_bytes=size_bytes,
+    )
+    if not target_fid:
+        return ""
+
+    save_payload: dict[str, Any] = {
+        "pwd_id": share_code,
+        "stoken": stoken,
+        "to_pdir_fid": cache_dir_fid,
+        "pdir_fid": target_pdir,
+        "scene": "link",
+        "fid_list": [target_fid],
+        "fid_token_list": [target_token] if target_token else [],
+    }
+    try:
+        save_resp = await client.post(
+            "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc",
+            json=save_payload,
+            headers=_quark_tv_web_headers(cur_cookie),
+        )
+    except httpx.HTTPError:
+        return ""
+    cur_cookie = _merge_cookie_str(cur_cookie, save_resp.headers.get_list("set-cookie"))
+    try:
+        save_body = save_resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(save_body, dict):
+        return ""
+    save_code = save_body.get("code") if save_body.get("code") is not None else save_body.get("status")
+    if save_code in (4100024, 23001) or "已保存" in str(save_body.get("message") or ""):
+        refreshed_items, _cur_cookie = await _quark_tv_list_owned_dir(client, cur_cookie, cache_dir_fid)
+        return _quark_tv_match_cached_file(refreshed_items or [], file_name, size_bytes)
+    if save_resp.is_error or not _quark_tv_envelope_ok(save_body):
+        return ""
+    save_data = save_body.get("data") if isinstance(save_body.get("data"), dict) else {}
+    direct_fid = _quark_tv_extract_saved_fid(save_data)
+    if direct_fid:
+        return direct_fid
+    task_id = str(save_data.get("task_id") or save_body.get("task_id") or "").strip()
+    if not task_id:
+        refreshed_items, _cur_cookie = await _quark_tv_list_owned_dir(client, cur_cookie, cache_dir_fid)
+        return _quark_tv_match_cached_file(refreshed_items or [], file_name, size_bytes)
+
+    for idx in range(_QUARK_TV_TASK_POLL_MAX_ATTEMPTS):
+        if idx > 0:
+            await asyncio.sleep(_QUARK_TV_TASK_POLL_INTERVAL_SECONDS)
+        try:
+            task_resp = await client.get(
+                "https://drive-pc.quark.cn/1/clouddrive/task",
+                params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": idx},
+                headers=_quark_tv_web_headers(cur_cookie),
+            )
+        except httpx.HTTPError:
+            continue
+        cur_cookie = _merge_cookie_str(cur_cookie, task_resp.headers.get_list("set-cookie"))
+        if task_resp.is_error:
+            continue
+        try:
+            task_body = task_resp.json()
+        except ValueError:
+            continue
+        if not isinstance(task_body, dict):
+            continue
+        t_data = task_body.get("data") if isinstance(task_body.get("data"), dict) else {}
+        t_status = t_data.get("status")
+        if t_status == 2:
+            saved_fid = _quark_tv_extract_saved_fid(t_data)
+            if saved_fid:
+                return saved_fid
+            refreshed_items, _cur_cookie = await _quark_tv_list_owned_dir(client, cur_cookie, cache_dir_fid)
+            return _quark_tv_match_cached_file(refreshed_items or [], file_name, size_bytes)
+        if t_status == 3:
+            return ""
+    return ""
+
+
+_QUARK_TV_RESOLUTION_PRIORITY: tuple[str, ...] = ("4k", "2k", "super", "high", "normal", "low")
+
+
+def _quark_tv_pick_best_streaming_url(data: dict[str, Any]) -> str | None:
+    raw_items = data.get("video_info")
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        candidates.extend(it for it in raw_items if isinstance(it, dict))
+    elif isinstance(raw_items, dict):
+        candidates.append(raw_items)
+    if not candidates:
+        video_list = data.get("video_list")
+        if isinstance(video_list, list):
+            for entry in video_list:
+                if not isinstance(entry, dict):
+                    continue
+                nested = entry.get("video_info")
+                if isinstance(nested, dict):
+                    merged = dict(nested)
+                    if not merged.get("resolution") and entry.get("resolution"):
+                        merged["resolution"] = entry.get("resolution")
+                    candidates.append(merged)
+                elif entry.get("url"):
+                    candidates.append(entry)
+
+    rank_map = {res: idx for idx, res in enumerate(_QUARK_TV_RESOLUTION_PRIORITY)}
+    playable: list[tuple[tuple[int, int, float], str]] = []
+    for item in candidates:
+        url = item.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            continue
+        accessable = item.get("accessable")
+        if accessable is False or accessable == 0:
+            continue
+        trans_status = str(item.get("trans_status") or "").strip().lower()
+        if trans_status and trans_status != "success":
+            continue
+        res_key = str(item.get("resolution") or "").strip().lower()
+        res_rank = rank_map.get(res_key, len(_QUARK_TV_RESOLUTION_PRIORITY))
+        try:
+            pixels = int(item.get("width") or 0) * int(item.get("height") or 0)
+        except (TypeError, ValueError):
+            pixels = 0
+        try:
+            bitrate = float(item.get("bitrate") or 0.0)
+        except (TypeError, ValueError):
+            bitrate = 0.0
+        playable.append(((res_rank, -pixels, -bitrate), url))
+    if not playable:
+        return None
+    playable.sort(key=lambda pair: pair[0])
+    return playable[0][1]
+
+
+def _quark_tv_is_token_invalid(body: dict[str, Any]) -> bool:
+    status = body.get("status")
+    errno = body.get("errno")
+    err_info = str(body.get("error_info") or body.get("message") or "").lower()
+    return (
+        (status == -1 and errno in (10001, 11001))
+        or "access token" in err_info
+        or "token无效" in err_info
+    )
+
+
+async def _quark_tv_request_file_api(
+    client: httpx.AsyncClient,
+    auth: dict[str, Any],
+    owned_fid: str,
+    *,
+    method: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    pathname = "/file"
+    headers, req_id = _quark_tv_sign_headers("GET", pathname, auth["device_id"])
+    params = {
+        **_quark_tv_base_params(auth["device_id"], req_id),
+        "access_token": auth["access_token"],
+        "method": method,
+        "group_by": "source",
+        "fid": owned_fid,
+        "resolution": "low,normal,high,super,2k,4k",
+        "support": "dolby_vision",
+    }
+    try:
+        resp = await client.get(f"{QUARK_TV_API_BASE}{pathname}", params=params, headers=headers)
+    except httpx.HTTPError:
+        return None, False
+    if resp.status_code in (401, 403):
+        return None, True
+    if resp.is_error:
+        return None, False
+    try:
+        body = resp.json()
+    except ValueError:
+        return None, False
+    if not isinstance(body, dict):
+        return None, False
+    if _quark_tv_is_token_invalid(body):
+        return None, True
+    status = body.get("status")
+    errno = body.get("errno")
+    if status not in (None, 0, 200) or errno not in (None, 0):
+        return None, False
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return None, False
+    return data, False
+
+
+async def _quark_tv_request_streaming_url(
+    client: httpx.AsyncClient,
+    auth: dict[str, Any],
+    owned_fid: str,
+) -> tuple[str | None, bool]:
+    data, token_invalid = await _quark_tv_request_file_api(client, auth, owned_fid, method="streaming")
+    if token_invalid or data is None:
+        return None, token_invalid
+    return _quark_tv_pick_best_streaming_url(data), False
+
+
+async def _quark_tv_request_download_url(
+    client: httpx.AsyncClient,
+    auth: dict[str, Any],
+    owned_fid: str,
+) -> tuple[str | None, bool]:
+    data, token_invalid = await _quark_tv_request_file_api(client, auth, owned_fid, method="download")
+    if token_invalid or data is None:
+        return None, token_invalid
+    dl_url = data.get("download_url") or data.get("url")
+    if isinstance(dl_url, str) and dl_url.startswith("https://"):
+        return dl_url, False
+    return None, False
+
+
 class QuarkPlugin:
     id = 'quark'
     name = '夸克网盘'
     kind = 'drive_adapter'
-    version = '1.1.7'
+    version = '1.1.9'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
@@ -3528,6 +4326,7 @@ class QuarkPlugin:
     share_playback_account_mode_key = 'quark.share.account.pc'
     share_playback_account_mode_label = '夸克分享直连（PC）'
     share_playback_current_mode_key = 'quark.share.current.pc'
+    direct_playback_auth_label = 'TV 直连授权'
 
     def __init__(self, config=None):
         self.config = config or {}
@@ -3659,6 +4458,272 @@ class QuarkPlugin:
             'user_agent': user_agent or QUARK_PC_USER_AGENT,
             'referer': 'https://pan.quark.cn/',
         }
+
+    @staticmethod
+    def needs_cookie_refresh(raw_cookie: str) -> bool:
+        return _quark_needs_cookie_refresh(raw_cookie)
+
+    @staticmethod
+    async def refresh_cookie(raw_cookie: str, *, transport=None) -> str | None:
+        return await refresh_quark_cookie(raw_cookie, transport=transport)
+
+    @staticmethod
+    async def direct_playback_auth_start(
+        account_id: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> dict[str, Any]:
+        acc_id = str(account_id or "").strip()
+        if not acc_id:
+            raise AppError("缺少账号标识", 400, "ValidationError")
+        device_id = hashlib.md5(f"hms-quark-tv:{acc_id}:{time.time_ns()}".encode("utf-8")).hexdigest()
+        pathname = "/oauth/authorize"
+        headers, req_id = _quark_tv_sign_headers("GET", pathname, device_id)
+        params = {
+            **_quark_tv_base_params(device_id, req_id),
+            "auth_type": "code",
+            "client_id": QUARK_TV_CLIENT_ID,
+            "scope": "netdisk",
+            "qrcode": "1",
+            "qr_width": "460",
+            "qr_height": "460",
+        }
+        async with _ClientOwner(transport=transport) as owner:
+            assert owner._client is not None
+            try:
+                resp = await owner._client.get(f"{QUARK_TV_API_BASE}{pathname}", params=params, headers=headers)
+            except httpx.HTTPError:
+                raise AppError("获取夸克 TV 授权二维码失败", 502, "ExternalServiceError") from None
+        if resp.is_error:
+            raise AppError("获取夸克 TV 授权二维码失败", 502, "ExternalServiceError")
+        try:
+            body = resp.json()
+        except ValueError:
+            raise AppError("获取夸克 TV 授权二维码失败", 502, "ExternalServiceError") from None
+        if not _quark_tv_envelope_ok(body):
+            raise AppError("获取夸克 TV 授权二维码失败", 502, "ExternalServiceError")
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        qr_data = body.get("qr_data") or data.get("qr_data")
+        query_token = body.get("query_token") or data.get("query_token")
+        if not isinstance(qr_data, str) or not qr_data or not isinstance(query_token, str) or not query_token:
+            raise AppError("获取夸克 TV 授权二维码失败", 502, "ExternalServiceError")
+        now_mono = time.monotonic()
+        with _QUARK_TV_STATE_LOCK:
+            _quark_tv_prune_pending_locked(now_mono)
+            _set_bounded_cache(
+                _QUARK_TV_PENDING_QR_BY_ACCOUNT,
+                acc_id,
+                {
+                    "device_id": device_id,
+                    "query_token": query_token,
+                    "expires_at": now_mono + _QUARK_TV_PENDING_QR_TTL_SECONDS,
+                },
+                _QUARK_TV_PENDING_QR_MAX_SIZE,
+            )
+        return {"qrcode": qr_data, "expires_in": 120}
+
+    @staticmethod
+    async def direct_playback_auth_poll(
+        account_id: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> dict[str, Any]:
+        acc_id = str(account_id or "").strip()
+        if not acc_id:
+            return {"status": "expired"}
+        now_mono = time.monotonic()
+        with _QUARK_TV_STATE_LOCK:
+            _quark_tv_prune_pending_locked(now_mono)
+            pending = _QUARK_TV_PENDING_QR_BY_ACCOUNT.get(acc_id)
+            if not pending:
+                return {"status": "expired"}
+            device_id = str(pending.get("device_id") or "")
+            query_token = str(pending.get("query_token") or "")
+        if not device_id or not query_token:
+            with _QUARK_TV_STATE_LOCK:
+                _QUARK_TV_PENDING_QR_BY_ACCOUNT.pop(acc_id, None)
+            return {"status": "expired"}
+
+        pathname = "/oauth/code"
+        headers, req_id = _quark_tv_sign_headers("GET", pathname, device_id)
+        params = {
+            **_quark_tv_base_params(device_id, req_id),
+            "client_id": QUARK_TV_CLIENT_ID,
+            "scope": "netdisk",
+            "query_token": query_token,
+        }
+        async with _ClientOwner(transport=transport) as owner:
+            assert owner._client is not None
+            try:
+                resp = await owner._client.get(f"{QUARK_TV_API_BASE}{pathname}", params=params, headers=headers)
+            except httpx.HTTPError:
+                raise AppError("查询夸克 TV 授权状态失败", 502, "ExternalServiceError") from None
+            if resp.is_error:
+                raise AppError("查询夸克 TV 授权状态失败", 502, "ExternalServiceError")
+            try:
+                body = resp.json()
+            except ValueError:
+                raise AppError("查询夸克 TV 授权状态失败", 502, "ExternalServiceError") from None
+            if not isinstance(body, dict):
+                return {"status": "waiting"}
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            raw_code = body.get("code") if isinstance(body.get("code"), str) else data.get("code")
+            code = raw_code.strip() if isinstance(raw_code, str) else ""
+            if not code:
+                if body.get("errno") in (10002, 10003):
+                    with _QUARK_TV_STATE_LOCK:
+                        _QUARK_TV_PENDING_QR_BY_ACCOUNT.pop(acc_id, None)
+                    return {"status": "expired"}
+                return {"status": "waiting"}
+
+            auth_payload = await _quark_tv_exchange_token(
+                owner._client,
+                device_id=device_id,
+                code=code,
+            )
+            with _QUARK_TV_STATE_LOCK:
+                _QUARK_TV_PENDING_QR_BY_ACCOUNT.pop(acc_id, None)
+            if auth_payload is None:
+                raise AppError("夸克 TV 授权换票失败", 502, "ExternalServiceError")
+            return {
+                "status": "authorized",
+                "auth": auth_payload,
+                "expires_at": auth_payload["expires_at"],
+            }
+
+    @staticmethod
+    async def resolve_direct_playback_url(
+        *,
+        auth: dict[str, Any],
+        account_id: str,
+        source_kind: str,
+        web_cookie: str,
+        file_id: str,
+        file_name: str,
+        size_bytes: int,
+        share_code: str = "",
+        receive_code: str = "",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(auth, dict):
+            return {"url": None, "auth": None}
+        device_id = str(auth.get("device_id") or "").strip()
+        refresh_token = str(auth.get("refresh_token") or "").strip()
+        access_token = str(auth.get("access_token") or "").strip()
+        raw_expires_at = auth.get("expires_at")
+        expires_at = raw_expires_at if isinstance(raw_expires_at, int) and not isinstance(raw_expires_at, bool) else 0
+        if not device_id or not refresh_token:
+            return {"url": None, "auth": None}
+
+        cur_auth: dict[str, Any] = {
+            "device_id": device_id,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": expires_at,
+        }
+        updated_auth: dict[str, Any] | None = None
+        is_owned = str(source_kind or "").strip().lower() == "owned"
+        raw_fid = _quark_tv_decode_fid(file_id)
+        if is_owned and not raw_fid:
+            return {"url": None, "auth": None}
+        if not is_owned and not str(share_code or "").strip():
+            return {"url": None, "auth": None}
+
+        acc_id = str(account_id or "").strip()
+        sc = str(share_code or "").strip()
+        rc = str(receive_code or "").strip()
+        fname = str(file_name or "")
+        fsize = max(0, int(size_bytes or 0))
+        stage_key = (acc_id, sc, raw_fid or f"{fname}:{fsize}")
+
+        async with _ClientOwner(transport=transport) as owner:
+            assert owner._client is not None
+            client = owner._client
+
+            now = int(time.time())
+            if not cur_auth["access_token"] or (
+                cur_auth["expires_at"] > 0
+                and cur_auth["expires_at"] <= now + _QUARK_TV_TOKEN_REFRESH_MARGIN_SECONDS
+            ):
+                refreshed = await _quark_tv_exchange_token(
+                    client,
+                    device_id=cur_auth["device_id"],
+                    refresh_token=cur_auth["refresh_token"],
+                )
+                if refreshed is None:
+                    return {"url": None, "auth": None}
+                cur_auth = refreshed
+                updated_auth = dict(refreshed)
+
+            refreshed_on_invalid = False
+
+            async def _call_with_refresh(fetcher, target_fid: str) -> tuple[str | None, bool]:
+                nonlocal cur_auth, updated_auth, refreshed_on_invalid
+                url, token_invalid = await fetcher(client, cur_auth, target_fid)
+                if token_invalid and not refreshed_on_invalid:
+                    refreshed_on_invalid = True
+                    new_auth = await _quark_tv_exchange_token(
+                        client,
+                        device_id=cur_auth["device_id"],
+                        refresh_token=cur_auth["refresh_token"],
+                    )
+                    if new_auth is None:
+                        return None, True
+                    cur_auth = new_auth
+                    updated_auth = dict(new_auth)
+                    url, token_invalid = await fetcher(client, cur_auth, target_fid)
+                return url, token_invalid
+
+            async def _resolve_with_refresh(target_fid: str) -> tuple[str | None, bool]:
+                # Prefer method=streaming (highest playable resolution, avoids sp=100 open-ended download throttle).
+                strm_url, token_invalid = await _call_with_refresh(_quark_tv_request_streaming_url, target_fid)
+                if strm_url or token_invalid:
+                    return strm_url, token_invalid
+                return await _call_with_refresh(_quark_tv_request_download_url, target_fid)
+
+            used_cached_stage = False
+            if is_owned:
+                owned_fid = raw_fid
+            else:
+                cached_fid = _quark_tv_get_staged_fid(stage_key)
+                if cached_fid:
+                    owned_fid = cached_fid
+                    used_cached_stage = True
+                else:
+                    owned_fid = await _quark_tv_stage_share_file(
+                        client,
+                        account_id=acc_id,
+                        web_cookie=web_cookie,
+                        share_code=sc,
+                        receive_code=rc,
+                        raw_fid=raw_fid,
+                        file_name=fname,
+                        size_bytes=fsize,
+                    )
+                    if owned_fid:
+                        _quark_tv_set_staged_fid(stage_key, owned_fid)
+
+            if not owned_fid:
+                return {"url": None, "auth": updated_auth}
+
+            dl_url, token_invalid = await _resolve_with_refresh(owned_fid)
+            if not dl_url and not is_owned and used_cached_stage and not token_invalid:
+                _quark_tv_pop_staged_fid(stage_key)
+                re_staged_fid = await _quark_tv_stage_share_file(
+                    client,
+                    account_id=acc_id,
+                    web_cookie=web_cookie,
+                    share_code=sc,
+                    receive_code=rc,
+                    raw_fid=raw_fid,
+                    file_name=fname,
+                    size_bytes=fsize,
+                )
+                if re_staged_fid:
+                    _quark_tv_set_staged_fid(stage_key, re_staged_fid)
+                    dl_url, _token_invalid = await _resolve_with_refresh(re_staged_fid)
+
+            return {"url": dl_url, "auth": updated_auth}
 
     async def verify_cookie(self, cookie, *, transport=None):
         norm_cookie, uid = parse_and_normalize_quark_cookie(cookie)

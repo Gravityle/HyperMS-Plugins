@@ -7,17 +7,17 @@ HyperMS 官方独立插件源码与插件开发文档仓库。所有插件均基
 | 插件 ID | 名称 | 类型 | 版本 | 源码目录 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `douban` | 豆瓣 | `poster_source`（海报来源） | `1.0.0` | [`plugins/douban`](plugins/douban) | 豆瓣热门电影、剧集、综艺与片单推荐来源 |
-| `tmdb` | TMDB | `poster_source`（海报来源） | `1.0.3` | [`plugins/tmdb`](plugins/tmdb) | TMDB 推荐列表与影视元数据只读适配器 |
-| `pansou` | 盘搜 | `resource_source`（数据搜索源） | `1.0.0` | [`plugins/pansou`](plugins/pansou) | PanSou 网盘及磁力/ED2K 资源聚合搜索源 |
+| `tmdb` | TMDB | `poster_source`（海报来源） | `1.0.4` | [`plugins/tmdb`](plugins/tmdb) | TMDB 推荐列表与影视元数据只读适配器 |
+| `pansou` | 盘搜 | `resource_source`（数据搜索源） | `1.0.2` | [`plugins/pansou`](plugins/pansou) | PanSou 网盘及磁力/ED2K 资源聚合搜索源 |
 | `torznab_pt` | Torznab / PT 站点 | `resource_source`（数据搜索源） | `1.0.0` | [`plugins/torznab_pt`](plugins/torznab_pt) | Torznab / PT 站点种子与磁力聚合资源搜索源（支持延迟载荷交付） |
-| `emby` | Emby | `media_server`（媒体服务器） | `1.0.2` | [`plugins/emby`](plugins/emby) | Emby 媒体服务器连接、媒体库与计数适配器 |
-| `jellyfin` | Jellyfin | `media_server`（媒体服务器） | `1.0.2` | [`plugins/jellyfin`](plugins/jellyfin) | Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器 |
-| `feiniu` | 飞牛影视 | `media_server`（媒体服务器） | `1.0.2` | [`plugins/feiniu`](plugins/feiniu) | 飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器 |
-| `jiyingshi` | 极影视 | `media_server`（媒体服务器） | `1.0.2` | [`plugins/jiyingshi`](plugins/jiyingshi) | 极影视（UGREEN/NAS 极空间影视服务）连接与媒体库适配器 |
-| `p115` | 115网盘 | `drive_adapter`（网盘适配器） | `1.1.2` | [`plugins/p115`](plugins/p115) | 115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别（含 `modules/*.py` 多文件模块化结构） |
-| `quark` | 夸克网盘 | `drive_adapter`（网盘适配器） | `1.1.1` | [`plugins/quark`](plugins/quark) | 夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器 |
-| `guangya` | 光鸭网盘 | `drive_adapter`（网盘适配器） | `1.1.1` | [`plugins/guangya`](plugins/guangya) | 光鸭网盘目录读取、分享浏览、转存与链接识别适配器 |
-| `qbittorrent` | qBittorrent | `downloader_adapter`（下载器） | `1.0.0` | [`plugins/qbittorrent`](plugins/qbittorrent) | qBittorrent 下载器连接校验、任务队列控制、下载目录读取与磁力/种子推送 |
+| `emby` | Emby | `media_server`（媒体服务器） | `1.0.3` | [`plugins/emby`](plugins/emby) | Emby 媒体服务器连接、媒体库与计数适配器 |
+| `jellyfin` | Jellyfin | `media_server`（媒体服务器） | `1.0.3` | [`plugins/jellyfin`](plugins/jellyfin) | Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器 |
+| `feiniu` | 飞牛影视 | `media_server`（媒体服务器） | `1.0.3` | [`plugins/feiniu`](plugins/feiniu) | 飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器 |
+| `jiyingshi` | 极影视 | `media_server`（媒体服务器） | `1.0.3` | [`plugins/jiyingshi`](plugins/jiyingshi) | 极影视（UGREEN/NAS 极空间影视服务）连接与媒体库适配器 |
+| `p115` | 115网盘 | `drive_adapter`（网盘适配器） | `1.1.11` | [`plugins/p115`](plugins/p115) | 115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别（含 `modules/*.py` 多文件模块化结构） |
+| `quark` | 夸克网盘 | `drive_adapter`（网盘适配器） | `1.1.9` | [`plugins/quark`](plugins/quark) | 夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器 |
+| `guangya` | 光鸭网盘 | `drive_adapter`（网盘适配器） | `1.1.9` | [`plugins/guangya`](plugins/guangya) | 光鸭网盘目录读取、分享浏览、转存与链接识别适配器 |
+| `qbittorrent` | qBittorrent | `downloader_adapter`（下载器） | `1.0.1` | [`plugins/qbittorrent`](plugins/qbittorrent) | qBittorrent 下载器连接校验、任务队列控制、下载目录读取与磁力/种子推送 |
 
 ## 2. 官方扩展插件清单（`extensions/`，共 5 个）
 

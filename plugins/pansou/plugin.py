@@ -92,7 +92,7 @@ class PanSouPlugin:
     id = "pansou"
     name = "盘搜"
     kind = "resource_source"
-    version = "1.0.0"
+    version = "1.0.2"
     type_contract_version = 1
     sdk_version = 1
     content_types = ("video", "anime", "music", "novel", "book")
@@ -191,6 +191,7 @@ class PanSouPlugin:
                 "configured": bool(self._api_url),
                 "pagination": "none",
                 "supports_cloud_types": True,
+                "drop_unrecognized_noise": True,
                 "default_limit": 50,
                 "max_limit": 300,
             }
@@ -247,10 +248,16 @@ class PanSouPlugin:
             or type(payload.get("code")) is not int
             or payload["code"] != 0
             or not isinstance(payload.get("data"), dict)
-            or not isinstance(payload["data"].get("merged_by_type"), dict)
         ):
             raise _upstream_error()
-        merged = payload["data"]["merged_by_type"]
+        data = payload["data"]
+        merged = data.get("merged_by_type")
+        if merged is None:
+            if type(data.get("total")) is int and data["total"] == 0:
+                return []
+            raise _upstream_error()
+        if not isinstance(merged, dict):
+            raise _upstream_error()
         if len(merged) > 100:
             raise _upstream_error()
         total = 0

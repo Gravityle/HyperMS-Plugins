@@ -5,7 +5,7 @@
     "id": "tmdb",
     "name": "TMDB",
     "kind": "poster_source",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "type_contract_version": 1,
     "sdk_version": 1,
     "content_types": [

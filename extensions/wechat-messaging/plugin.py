@@ -333,6 +333,24 @@ class WeComAppRuntime:
         if owned is not None:
             await owned.aclose()
 
+def _classify_http_send_failure(err: AppError, status_code: int, *, uncertain_on_200: bool = False) -> AppError:
+    err.upstream_status = status_code
+    if status_code >= 500 or (200 <= status_code < 300 and status_code != 200) or (300 <= status_code < 400):
+        err.delivery_uncertain = True
+    elif 400 <= status_code < 500:
+        if status_code in {401, 403, 404, 429}:
+            err.allow_text_fallback = False
+        else:
+            err.delivery_uncertain = False
+            err.allow_text_fallback = True
+    elif uncertain_on_200:
+        err.delivery_uncertain = True
+    else:
+        err.delivery_uncertain = False
+        err.allow_text_fallback = True
+    return err
+
+
 @rich_text_fallback
 async def send_wechat_app_message(*, corpid: str, appid: str, secret: str, touser: str='@all', title: str='HyperMS 通知测试', body: str='这是一条来自 HyperMS 的企业微信应用测试消息。', image_url: str | None=None, link_url: str | None=None, api_base: str=DEFAULT_WECHAT_API_BASE, proxy_url: str | None=None, client: httpx.AsyncClient | None=None, transport: httpx.AsyncBaseTransport | None=None) -> dict[str, Any]:
     cid = _clean_str(corpid, field_name='corpid', max_len=128)
@@ -348,16 +366,43 @@ async def send_wechat_app_message(*, corpid: str, appid: str, secret: str, touse
             token_resp = await http.get(f'{base}/cgi-bin/gettoken', params={'corpid': cid, 'corpsecret': sec})
         except httpx.HTTPError as exc:
             detail = sanitize_error_text(exc, secrets=secrets_list)
-            raise AppError(f'企业微信获取 access_token 网络异常：{detail}', 502, 'ExternalServiceError') from None
+            err = AppError(f'企业微信获取 access_token 网络异常：{detail}', 502, 'ExternalServiceError')
+            err.allow_text_fallback = False
+            raise err from None
+        if token_resp.status_code != 200:
+            detail = ''
+            try:
+                err_data = token_resp.json()
+                if isinstance(err_data, dict):
+                    detail = str(err_data.get('errmsg') or '')
+            except ValueError:
+                detail = ''
+            errmsg = sanitize_error_text(detail or f'HTTP {token_resp.status_code}', secrets=secrets_list)
+            err = AppError(f'企业微信获取 access_token 失败：{errmsg}', 502, 'ExternalServiceError')
+            err.upstream_status = token_resp.status_code
+            err.allow_text_fallback = False
+            raise err
         try:
             token_data = token_resp.json()
         except ValueError:
-            token_data = {}
-        access_token = token_data.get('access_token') if isinstance(token_data, dict) else None
-        errcode = token_data.get('errcode', 0) if isinstance(token_data, dict) else -1
-        if token_resp.status_code >= 400 or errcode not in (0, None) or (not isinstance(access_token, str)) or (not access_token):
-            errmsg = sanitize_error_text(token_data.get('errmsg') if isinstance(token_data, dict) else f'HTTP {token_resp.status_code}', secrets=secrets_list)
-            raise AppError(f'企业微信获取 access_token 失败：{errmsg}', 502, 'ExternalServiceError')
+            err = AppError('企业微信获取 access_token 响应不是有效 JSON', 502, 'ExternalServiceError')
+            err.upstream_status = token_resp.status_code
+            err.allow_text_fallback = False
+            raise err from None
+        if not isinstance(token_data, dict):
+            err = AppError('企业微信获取 access_token 响应格式无效', 502, 'ExternalServiceError')
+            err.upstream_status = token_resp.status_code
+            err.allow_text_fallback = False
+            raise err
+        access_token = token_data.get('access_token')
+        errcode = token_data.get('errcode')
+        if type(errcode) is not int or errcode != 0 or not isinstance(access_token, str) or not access_token:
+            err_text = token_data.get('errmsg') or ('缺少业务成功码 errcode' if 'errcode' not in token_data else f'errcode={errcode!r}')
+            errmsg = sanitize_error_text(err_text, secrets=secrets_list)
+            err = AppError(f'企业微信获取 access_token 失败：{errmsg}', 502, 'ExternalServiceError')
+            err.upstream_status = token_resp.status_code
+            err.allow_text_fallback = False
+            raise err
         secrets_list.append(access_token)
         agent_id: int | str = int(aid) if aid.isdigit() else aid
         if image_url and image_url.strip().lower().startswith(('http://', 'https://')):
@@ -369,15 +414,35 @@ async def send_wechat_app_message(*, corpid: str, appid: str, secret: str, touse
             send_resp = await http.post(f'{base}/cgi-bin/message/send', params={'access_token': access_token}, json=send_payload)
         except httpx.HTTPError as exc:
             detail = sanitize_error_text(exc, secrets=secrets_list)
-            raise AppError(f'企业微信消息推送网络异常：{detail}', 502, 'ExternalServiceError') from None
+            err = AppError(f'企业微信消息推送网络异常：{detail}', 502, 'ExternalServiceError')
+            err.delivery_uncertain = True
+            raise err from None
+    if send_resp.status_code != 200:
+        detail = ''
+        try:
+            err_data = send_resp.json()
+            if isinstance(err_data, dict):
+                detail = str(err_data.get('errmsg') or '')
+        except ValueError:
+            detail = ''
+        errmsg = sanitize_error_text(detail or f'HTTP {send_resp.status_code}', secrets=secrets_list)
+        err = AppError(f'企业微信消息发送失败：{errmsg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, send_resp.status_code)
     try:
         send_data = send_resp.json()
     except ValueError:
-        send_data = {}
-    send_errcode = send_data.get('errcode', 0) if isinstance(send_data, dict) else -1
-    if send_resp.status_code >= 400 or send_errcode not in (0, None):
-        errmsg = sanitize_error_text(send_data.get('errmsg') if isinstance(send_data, dict) else f'HTTP {send_resp.status_code}', secrets=secrets_list)
-        raise AppError(f'企业微信消息发送失败：{errmsg}', 502, 'ExternalServiceError')
+        err = AppError('企业微信消息发送响应不是有效 JSON，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, send_resp.status_code, uncertain_on_200=True) from None
+    if not isinstance(send_data, dict):
+        err = AppError('企业微信消息发送响应格式无效，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, send_resp.status_code, uncertain_on_200=True)
+    send_errcode = send_data.get('errcode')
+    if type(send_errcode) is not int or send_errcode != 0:
+        is_uncertain = 'errcode' not in send_data or type(send_errcode) is not int
+        err_text = send_data.get('errmsg') or ('缺少业务成功码 errcode' if 'errcode' not in send_data else f'errcode={send_errcode!r}')
+        errmsg = sanitize_error_text(err_text, secrets=secrets_list)
+        err = AppError(f'企业微信消息发送失败：{errmsg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, send_resp.status_code, uncertain_on_200=is_uncertain)
     return {'channel': 'wechat', 'ok': True, 'sent': True, 'touser': target_user, 'msgid': send_data.get('msgid', '') if isinstance(send_data, dict) else '', 'message': '企业微信应用测试消息发送成功'}
 
 class Transport:

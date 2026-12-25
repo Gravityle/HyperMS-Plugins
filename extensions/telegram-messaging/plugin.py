@@ -303,6 +303,24 @@ class TelegramBotRuntime:
                     raise
                 backoff = min(30.0, backoff * 2.0)
 
+def _classify_http_send_failure(err: AppError, status_code: int, *, uncertain_on_200: bool = False) -> AppError:
+    err.upstream_status = status_code
+    if status_code >= 500 or (200 <= status_code < 300 and status_code != 200) or (300 <= status_code < 400):
+        err.delivery_uncertain = True
+    elif 400 <= status_code < 500:
+        if status_code in {401, 403, 404, 429}:
+            err.allow_text_fallback = False
+        else:
+            err.delivery_uncertain = False
+            err.allow_text_fallback = True
+    elif uncertain_on_200:
+        err.delivery_uncertain = True
+    else:
+        err.delivery_uncertain = False
+        err.allow_text_fallback = True
+    return err
+
+
 @rich_text_fallback
 async def send_telegram_message(*, bot_token: str, chat_id: str, title: str='HyperMS 通知测试', body: str='这是一条来自 HyperMS 的 Telegram 通道测试消息。', image_url: str | None=None, link_url: str | None=None, api_base: str=DEFAULT_TELEGRAM_API_BASE, proxy_url: str | None=None, client: httpx.AsyncClient | None=None, transport: httpx.AsyncBaseTransport | None=None) -> dict[str, Any]:
     token = _clean_str(bot_token, field_name='bot_token', max_len=256)
@@ -329,21 +347,50 @@ async def send_telegram_message(*, bot_token: str, chat_id: str, title: str='Hyp
             try:
                 resp = await http.post(endpoint, json=req_json)
                 break
-            except httpx.TransportError as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
                 last_exc = exc
                 if attempt == 0:
                     await asyncio.sleep(0.05)
                     continue
+            except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                detail = sanitize_error_text(exc, secrets=secrets)
+                err = AppError(f'Telegram 请求发送后结果未知，已停止重试以避免重复发送：{detail}', 502, 'ExternalServiceError')
+                err.delivery_uncertain = True
+                raise err from None
+            except httpx.TransportError as exc:
+                detail = sanitize_error_text(exc, secrets=secrets)
+                err = AppError(f'Telegram 请求发送后传输异常，结果未知，已停止重试：{detail}', 502, 'ExternalServiceError')
+                err.delivery_uncertain = True
+                raise err from None
         if resp is None:
             detail = sanitize_error_text(last_exc, secrets=secrets)
             raise AppError(f'Telegram 请求网络失败：{detail}', 502, 'ExternalServiceError')
+    if resp.status_code != 200:
+        detail = ''
+        try:
+            err_data = resp.json()
+            if isinstance(err_data, dict):
+                detail = str(err_data.get('description') or '')
+        except ValueError:
+            detail = ''
+        desc = sanitize_error_text(detail or f'HTTP {resp.status_code}', secrets=secrets)
+        err = AppError(f"Telegram 消息发送失败：{desc or f'HTTP {resp.status_code}'}", 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code)
     try:
         data = resp.json()
     except ValueError:
-        data = {}
-    if resp.status_code >= 400 or not isinstance(data, dict) or data.get('ok') is not True:
-        desc = sanitize_error_text(data.get('description') if isinstance(data, dict) else f'HTTP {resp.status_code}', secrets=secrets)
-        raise AppError(f"Telegram 消息发送失败：{desc or f'HTTP {resp.status_code}'}", 502, 'ExternalServiceError')
+        err = AppError('Telegram 响应不是有效 JSON，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True) from None
+    if not isinstance(data, dict):
+        err = AppError('Telegram 响应格式无效，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True)
+    ok_val = data.get('ok')
+    if ok_val is not True:
+        is_uncertain = type(ok_val) is not bool
+        raw_desc = data.get('description') or ('缺少业务成功码 ok' if is_uncertain else f'ok={ok_val!r}')
+        desc = sanitize_error_text(raw_desc, secrets=secrets)
+        err = AppError(f"Telegram 消息发送失败：{desc or f'HTTP {resp.status_code}'}", 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=is_uncertain)
     result_obj = data.get('result') if isinstance(data.get('result'), dict) else {}
     return {'channel': 'telegram', 'ok': True, 'sent': True, 'chat_id': target_chat, 'message_id': result_obj.get('message_id'), 'message': 'Telegram 测试消息发送成功'}
 

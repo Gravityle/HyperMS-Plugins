@@ -211,7 +211,7 @@ class TMDBPlugin:
     id = "tmdb"
     name = "TMDB"
     kind = "poster_source"
-    version = "1.0.3"
+    version = "1.0.4"
     type_contract_version = 1
     sdk_version = 1
     content_types = ("video",)
@@ -219,6 +219,31 @@ class TMDBPlugin:
     capabilities = ("recommendation", "image_request", "metadata_search")
     default_source = "tmdb-editor-picks"
     encrypted_config_fields = ("api_key",)
+    proxy_probe_targets = (
+        ("TMDB Web", "https://www.themoviedb.org"),
+        ("TMDB API", "https://api.themoviedb.org/3/configuration"),
+    )
+    image_url_upgrades = {
+        "poster": {
+            "prefixes": (
+                "https://image.tmdb.org/t/p/w92/",
+                "https://image.tmdb.org/t/p/w154/",
+                "https://image.tmdb.org/t/p/w185/",
+                "https://image.tmdb.org/t/p/w342/",
+                "https://image.tmdb.org/t/p/w500/",
+            ),
+            "target": "https://image.tmdb.org/t/p/w780/",
+        },
+        "backdrop": {
+            "prefixes": (
+                "https://image.tmdb.org/t/p/w300/",
+                "https://image.tmdb.org/t/p/w500/",
+                "https://image.tmdb.org/t/p/w780/",
+                "https://image.tmdb.org/t/p/w1280/",
+            ),
+            "target": "https://image.tmdb.org/t/p/original/",
+        },
+    }
     config_fields = (
         {"key": "api_key", "label": "TMDB API Key（可选）", "type": "password", "sensitive": True},
         {
@@ -624,21 +649,36 @@ class TMDBMetadataProvider:
             raise AppError("搜索年份无效", 400)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise AppError("搜索数量无效", 400)
-        payload = await self._request("search/multi", {"query": title.strip(), "page": 1, "include_adult": "false"})
-        results = payload.get("results")
-        if not isinstance(results, list) or len(results) > 100:
-            raise _upstream_error()
-        items = []
-        for raw in results:
-            if not isinstance(raw, dict) or raw.get("media_type") != media_type:
-                continue
-            item = self._map(raw, media_type, details=False)
-            if item is None or (year is not None and item.year is not None and abs(item.year - year) > 1):
-                continue
-            items.append(item)
-            if len(items) >= limit:
-                break
-        return items
+        base_params = {"query": title.strip(), "page": 1, "include_adult": "false"}
+        endpoint = f"search/{media_type}"
+        year_param_key = "year" if media_type == "movie" else "first_air_date_year"
+
+        def _collect(payload: dict) -> list[MetadataItem]:
+            results = payload.get("results")
+            if not isinstance(results, list) or len(results) > 100:
+                raise _upstream_error()
+            collected = []
+            for raw in results:
+                if not isinstance(raw, dict):
+                    continue
+                raw_mt = raw.get("media_type")
+                if raw_mt is not None and raw_mt != media_type:
+                    continue
+                item = self._map(raw, media_type, details=False)
+                if item is None or (year is not None and item.year is not None and abs(item.year - year) > 1):
+                    continue
+                collected.append(item)
+                if len(collected) >= limit:
+                    break
+            return collected
+
+        if year is not None:
+            payload = await self._request(endpoint, {**base_params, year_param_key: str(year)})
+            items = _collect(payload)
+            if items:
+                return items
+        payload = await self._request(endpoint, base_params)
+        return _collect(payload)
 
     async def get_details(self, *, external_id: str, media_type: str) -> MetadataItem | None:
         self._validate(media_type)
@@ -974,7 +1014,7 @@ class TMDBMetadataProvider:
     async def _request(self, endpoint, params, *, allow_not_found=False):
         # Callers cannot supply URLs; even a future internal caller must use one
         # of these exact read-only paths.
-        if not re.fullmatch(r"search/multi|(?:movie|tv)/[1-9][0-9]{0,19}|tv/[1-9][0-9]{0,19}/season/[0-9]{1,3}(?:/episode/[1-9][0-9]{0,3})?", endpoint):
+        if not re.fullmatch(r"search/(?:multi|movie|tv)|(?:movie|tv)/[1-9][0-9]{0,19}|tv/[1-9][0-9]{0,19}/season/[0-9]{1,3}(?:/episode/[1-9][0-9]{0,3})?", endpoint):
             raise AppError("TMDB 请求路径无效", 400)
 
         async def fetch(client):

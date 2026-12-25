@@ -387,6 +387,24 @@ def feishu_card(title, body, link_url=None, image_key=None):
         elements.append({'tag': 'action', 'actions': [{'tag': 'button', 'text': {'tag': 'plain_text', 'content': '查看详情'}, 'url': link_url, 'type': 'primary'}]})
     return {'config': {'wide_screen_mode': True}, 'header': {'title': {'tag': 'plain_text', 'content': title[:128]}}, 'elements': elements}
 
+def _classify_http_send_failure(err: AppError, status_code: int, *, uncertain_on_200: bool = False) -> AppError:
+    err.upstream_status = status_code
+    if status_code >= 500 or (200 <= status_code < 300 and status_code != 200) or (300 <= status_code < 400):
+        err.delivery_uncertain = True
+    elif 400 <= status_code < 500:
+        if status_code in {401, 403, 404, 429}:
+            err.allow_text_fallback = False
+        else:
+            err.delivery_uncertain = False
+            err.allow_text_fallback = True
+    elif uncertain_on_200:
+        err.delivery_uncertain = True
+    else:
+        err.delivery_uncertain = False
+        err.allow_text_fallback = True
+    return err
+
+
 @rich_text_fallback
 async def send_feishu_bot_message(*, webhook_url: str='', sign_secret: str='', app_id: str='', app_secret: str='', receive_id: str='', receive_id_type: str='open_id', title: str='HyperMS 通知测试', body: str='这是一条来自 HyperMS 的飞书机器人测试消息。', image_url: str | None=None, link_url: str | None=None, api_base: str=DEFAULT_FEISHU_API_BASE, prefer_app_api: bool=False, proxy_url: str | None=None, client: httpx.AsyncClient | None=None, transport: httpx.AsyncBaseTransport | None=None) -> dict[str, Any]:
     clean_webhook = _clean_str(webhook_url, field_name='webhook_url', max_len=2048)
@@ -415,15 +433,42 @@ async def send_feishu_bot_message(*, webhook_url: str='', sign_secret: str='', a
                 resp = await http.post(target_url, json=webhook_body)
             except httpx.HTTPError as exc:
                 detail = sanitize_error_text(exc, secrets=secrets_list)
-                raise AppError(f'飞书 Webhook 请求失败：{detail}', 502, 'ExternalServiceError') from None
+                err = AppError(f'飞书 Webhook 请求失败：{detail}', 502, 'ExternalServiceError')
+                err.delivery_uncertain = True
+                raise err from None
+        if resp.status_code != 200:
+            detail = ''
+            try:
+                err_data = resp.json()
+                if isinstance(err_data, dict):
+                    detail = str(err_data.get('msg') or err_data.get('StatusMessage') or '')
+            except ValueError:
+                detail = ''
+            msg = sanitize_error_text(detail or f'HTTP {resp.status_code}', secrets=secrets_list)
+            err = AppError(f'飞书 Webhook 发送失败：{msg}', 502, 'ExternalServiceError')
+            raise _classify_http_send_failure(err, resp.status_code)
         try:
             data = resp.json()
         except ValueError:
-            data = {}
-        code = data.get('code', data.get('StatusCode', 0)) if isinstance(data, dict) else -1
-        if resp.status_code >= 400 or code not in (0, None):
-            msg = sanitize_error_text(data.get('msg') or data.get('StatusMessage') if isinstance(data, dict) else f'HTTP {resp.status_code}', secrets=secrets_list)
-            raise AppError(f'飞书 Webhook 发送失败：{msg}', 502, 'ExternalServiceError')
+            err = AppError('飞书 Webhook 响应不是有效 JSON，无法确认发送成功', 502, 'ExternalServiceError')
+            raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True) from None
+        if not isinstance(data, dict):
+            err = AppError('飞书 Webhook 响应格式无效，无法确认发送成功', 502, 'ExternalServiceError')
+            raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True)
+        if 'code' in data:
+            raw_code = data['code']
+        elif 'StatusCode' in data:
+            raw_code = data['StatusCode']
+        else:
+            raw_code = None
+        if type(raw_code) is not int or raw_code != 0:
+            is_uncertain = type(raw_code) is not int
+            err_text = data.get('msg') or data.get('StatusMessage') or (
+                f'异常响应码 {raw_code!r}' if raw_code is not None else '缺少业务成功码'
+            )
+            msg = sanitize_error_text(err_text, secrets=secrets_list)
+            err = AppError(f'飞书 Webhook 发送失败：{msg}', 502, 'ExternalServiceError')
+            raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=is_uncertain)
         return {'channel': 'feishu_bot', 'ok': True, 'sent': True, 'mode': 'webhook', 'message': '飞书机器人 Webhook 测试消息发送成功'}
     if not clean_app_id or not clean_app_secret:
         raise AppError('飞书机器人未配置自定义 Webhook 或自建应用 App ID / App Secret', 400, 'ValidationError')
@@ -437,16 +482,21 @@ async def send_feishu_bot_message(*, webhook_url: str='', sign_secret: str='', a
             token_resp = await http.post(f'{base}/open-apis/auth/v3/tenant_access_token/internal', json={'app_id': clean_app_id, 'app_secret': clean_app_secret})
         except httpx.HTTPError as exc:
             detail = sanitize_error_text(exc, secrets=secrets_list)
-            raise AppError(f'飞书获取 tenant_access_token 网络异常：{detail}', 502, 'ExternalServiceError') from None
+            err = AppError(f'飞书获取 tenant_access_token 网络异常：{detail}', 502, 'ExternalServiceError')
+            err.allow_text_fallback = False
+            raise err from None
         try:
             token_data = token_resp.json()
         except ValueError:
             token_data = {}
         tenant_token = token_data.get('tenant_access_token') if isinstance(token_data, dict) else None
-        t_code = token_data.get('code', -1) if isinstance(token_data, dict) else -1
-        if token_resp.status_code >= 400 or t_code != 0 or (not isinstance(tenant_token, str)) or (not tenant_token):
+        t_code = token_data.get('code') if isinstance(token_data, dict) else None
+        if token_resp.status_code != 200 or type(t_code) is not int or t_code != 0 or (not isinstance(tenant_token, str)) or (not tenant_token):
             t_msg = sanitize_error_text(token_data.get('msg') if isinstance(token_data, dict) else f'HTTP {token_resp.status_code}', secrets=secrets_list)
-            raise AppError(f'飞书获取 tenant_access_token 失败：{t_msg}', 502, 'ExternalServiceError')
+            err = AppError(f'飞书获取 tenant_access_token 失败：{t_msg or f"HTTP {token_resp.status_code}"}', 502, 'ExternalServiceError')
+            err.upstream_status = token_resp.status_code
+            err.allow_text_fallback = False
+            raise err
         secrets_list.append(tenant_token)
         card = None
         if image_url or link_url:
@@ -473,15 +523,42 @@ async def send_feishu_bot_message(*, webhook_url: str='', sign_secret: str='', a
             msg_resp = await http.post(f'{base}/open-apis/im/v1/messages', params={'receive_id_type': clean_rid_type}, headers={'Authorization': f'Bearer {tenant_token}'}, json={'receive_id': clean_receive_id, 'msg_type': 'interactive' if card else 'text', 'content': json.dumps(card or {'text': full_text[:4096]}, ensure_ascii=False)})
         except httpx.HTTPError as exc:
             detail = sanitize_error_text(exc, secrets=secrets_list)
-            raise AppError(f'飞书发送应用消息网络异常：{detail}', 502, 'ExternalServiceError') from None
+            err = AppError(f'飞书发送应用消息网络异常：{detail}', 502, 'ExternalServiceError')
+            err.delivery_uncertain = True
+            raise err from None
+    if msg_resp.status_code != 200:
+        detail = ''
+        try:
+            err_data = msg_resp.json()
+            if isinstance(err_data, dict):
+                detail = str(err_data.get('msg') or err_data.get('StatusMessage') or '')
+        except ValueError:
+            detail = ''
+        m_msg = sanitize_error_text(detail or f'HTTP {msg_resp.status_code}', secrets=secrets_list)
+        err = AppError(f'飞书应用消息发送失败：{m_msg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, msg_resp.status_code)
     try:
         msg_data = msg_resp.json()
     except ValueError:
-        msg_data = {}
-    m_code = msg_data.get('code', -1) if isinstance(msg_data, dict) else -1
-    if msg_resp.status_code >= 400 or m_code != 0:
-        m_msg = sanitize_error_text(msg_data.get('msg') if isinstance(msg_data, dict) else f'HTTP {msg_resp.status_code}', secrets=secrets_list)
-        raise AppError(f'飞书应用消息发送失败：{m_msg}', 502, 'ExternalServiceError')
+        err = AppError('飞书应用消息响应不是有效 JSON，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, msg_resp.status_code, uncertain_on_200=True) from None
+    if not isinstance(msg_data, dict):
+        err = AppError('飞书应用消息响应格式无效，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, msg_resp.status_code, uncertain_on_200=True)
+    if 'code' in msg_data:
+        m_code = msg_data['code']
+    elif 'StatusCode' in msg_data:
+        m_code = msg_data['StatusCode']
+    else:
+        m_code = None
+    if type(m_code) is not int or m_code != 0:
+        is_uncertain = type(m_code) is not int
+        raw_msg = msg_data.get('msg') or msg_data.get('StatusMessage') or (
+            f'异常响应码 {m_code!r}' if m_code is not None else '缺少业务成功码'
+        )
+        m_msg = sanitize_error_text(raw_msg, secrets=secrets_list)
+        err = AppError(f'飞书应用消息发送失败：{m_msg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, msg_resp.status_code, uncertain_on_200=is_uncertain)
     inner = msg_data.get('data') if isinstance(msg_data.get('data'), dict) else {}
     return {'channel': 'feishu_bot', 'ok': True, 'sent': True, 'mode': 'app', 'message_id': inner.get('message_id', ''), 'message': '飞书应用机器人测试消息发送成功'}
 

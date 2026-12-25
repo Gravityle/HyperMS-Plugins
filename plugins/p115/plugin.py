@@ -85,7 +85,7 @@ class P115Plugin:
     id = 'p115'
     name = '115网盘'
     kind = 'drive_adapter'
-    version = '1.1.10'
+    version = '1.1.11'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')
@@ -96,7 +96,6 @@ class P115Plugin:
         'drive_login',
         'link_recognition',
         'linked_share_read',
-        'share_update_watch',
         'owned_file_resource',
         'peer_files', 'peer_move', 'resource_actions', 'task_queue',
     )

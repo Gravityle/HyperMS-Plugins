@@ -9,6 +9,8 @@ import httpx
 
 from hms.sdk.v1.errors import AppError
 from hms.sdk.v1.media_servers import (
+    AnnotationMatch,
+    AnnotationQueryItem,
     ConnectionStatus,
     LibraryItem,
     LibraryItemCount,
@@ -17,12 +19,17 @@ from hms.sdk.v1.media_servers import (
     SeriesEpisodesQuery,
     SeriesEpisodesResult,
     ServerCounts,
+    candidate_matches_item,
+    candidate_type_kind,
     close_resource as _close,
+    coerce_optional_int,
     coerce_series_episodes_query,
     extract_candidate_tmdb_id,
     normalize_and_dedupe_episodes,
     parse_counts,
     parse_json_payload as _parse,
+    safe_identifier,
+    search_terms_for_item,
     select_matching_series_candidate,
     series_search_terms,
     validate_base_url as _validate_base_url,
@@ -482,54 +489,144 @@ class EmbyConnectionAdapter:
                 or self._base_url.casefold() in series_id.casefold()):
             return SeriesEpisodesResult(matched=False)
 
+        def _ep_page_key(item: dict) -> str:
+            raw_id = str(item.get('Id') or item.get('guid') or item.get('id') or '').strip()
+            if raw_id:
+                return f'id:{raw_id}'
+            return (
+                f"meta:{item.get('ParentIndexNumber')!r}:{item.get('IndexNumber')!r}:"
+                f"{str(item.get('Name') or item.get('name') or '').strip()}:"
+                f"{str(item.get('Path') or item.get('path') or '').strip()}"
+            )
+
         raw_episodes: list[dict] = []
         reported_total: int | None = None
         shows_url = f"{prefix}/Shows/{quote(series_id, safe=':-_.~')}/Episodes"
         start_index = 0
+        shows_got_valid = False
+        shows_complete = False
+        shows_seen_ids: set[str] = set()
         for _page in range(MAX_SERIES_EPISODE_PAGES):
+            shows_params: dict = {
+                'StartIndex': start_index,
+                'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                'Fields': SERIES_EPISODE_FIELDS,
+            }
+            if query.season_number is not None:
+                shows_params['Season'] = query.season_number
             page = await self._get_json_dict(
                 client,
                 shows_url,
-                params={
-                    'StartIndex': start_index,
-                    'Limit': SERIES_EPISODE_PAGE_LIMIT,
-                    'Fields': SERIES_EPISODE_FIELDS,
-                },
+                params=shows_params,
                 allow_404=True,
             )
             if not isinstance(page, dict):
                 break
-            if reported_total is None and type(page.get('TotalRecordCount')) is int and page['TotalRecordCount'] >= 0:
-                reported_total = page['TotalRecordCount']
-            page_items = page.get('Items') if isinstance(page.get('Items'), list) else page.get('items')
-            if not isinstance(page_items, list) or not page_items:
+            shows_got_valid = True
+            resp_start = page.get('StartIndex') if 'StartIndex' in page else page.get('startIndex')
+            if type(resp_start) is int and resp_start < start_index:
+                shows_complete = False
                 break
-            raw_episodes.extend(item for item in page_items if isinstance(item, dict))
+            raw_total = page.get('TotalRecordCount')
+            if type(raw_total) is int and raw_total >= 0:
+                reported_total = max(reported_total, raw_total) if reported_total is not None else raw_total
+            page_items = page.get('Items') if isinstance(page.get('Items'), list) else page.get('items')
+            if not isinstance(page_items, list):
+                break
+            if not page_items:
+                shows_complete = (reported_total is None or len(shows_seen_ids) >= reported_total)
+                break
+            page_new = 0
+            for item in page_items:
+                if not isinstance(item, dict):
+                    continue
+                raw_episodes.append(item)
+                key = _ep_page_key(item)
+                if key not in shows_seen_ids:
+                    shows_seen_ids.add(key)
+                    page_new += 1
+            if page_new == 0 and (reported_total is None or len(shows_seen_ids) < reported_total):
+                shows_complete = False
+                break
             fetched = len(page_items)
             start_index += fetched
-            if (reported_total is not None and start_index >= reported_total) or fetched < SERIES_EPISODE_PAGE_LIMIT:
+            if reported_total is not None and len(shows_seen_ids) >= reported_total:
+                shows_complete = True
+                break
+            if fetched < SERIES_EPISODE_PAGE_LIMIT and page_new > 0 and (reported_total is None or len(shows_seen_ids) >= reported_total):
+                shows_complete = True
+                break
+            if page_new == 0:
+                shows_complete = (reported_total is not None and len(shows_seen_ids) >= reported_total)
                 break
 
+        incomplete = not shows_got_valid or not shows_complete
+
         if not raw_episodes:
-            fallback_page = await self._get_json_dict(
-                client,
-                items_url,
-                params={
-                    'ParentId': series_id,
-                    'Recursive': 'true',
-                    'IncludeItemTypes': 'Episode',
-                    'StartIndex': 0,
-                    'Limit': SERIES_EPISODE_PAGE_LIMIT,
-                    'Fields': SERIES_EPISODE_FIELDS,
-                },
-                allow_404=True,
-            )
-            if isinstance(fallback_page, dict):
-                if reported_total is None and type(fallback_page.get('TotalRecordCount')) is int and fallback_page['TotalRecordCount'] >= 0:
-                    reported_total = fallback_page['TotalRecordCount']
+            fb_episodes: list[dict] = []
+            fb_total: int | None = None
+            fb_start = 0
+            fb_got_valid = False
+            fb_complete = False
+            fb_seen_ids: set[str] = set()
+            for _page in range(MAX_SERIES_EPISODE_PAGES):
+                fallback_page = await self._get_json_dict(
+                    client,
+                    items_url,
+                    params={
+                        'ParentId': series_id,
+                        'Recursive': 'true',
+                        'IncludeItemTypes': 'Episode',
+                        'StartIndex': fb_start,
+                        'Limit': SERIES_EPISODE_PAGE_LIMIT,
+                        'Fields': SERIES_EPISODE_FIELDS,
+                    },
+                    allow_404=True,
+                )
+                if not isinstance(fallback_page, dict):
+                    break
+                fb_got_valid = True
+                fb_resp_start = fallback_page.get('StartIndex') if 'StartIndex' in fallback_page else fallback_page.get('startIndex')
+                if type(fb_resp_start) is int and fb_resp_start < fb_start:
+                    fb_complete = False
+                    break
+                raw_fb_total = fallback_page.get('TotalRecordCount')
+                if type(raw_fb_total) is int and raw_fb_total >= 0:
+                    fb_total = max(fb_total, raw_fb_total) if fb_total is not None else raw_fb_total
                 fb_items = fallback_page.get('Items') if isinstance(fallback_page.get('Items'), list) else fallback_page.get('items')
-                if isinstance(fb_items, list):
-                    raw_episodes.extend(item for item in fb_items if isinstance(item, dict))
+                if not isinstance(fb_items, list):
+                    break
+                if not fb_items:
+                    fb_complete = (fb_total is None or len(fb_seen_ids) >= fb_total)
+                    break
+                fb_page_new = 0
+                for item in fb_items:
+                    if not isinstance(item, dict):
+                        continue
+                    fb_episodes.append(item)
+                    key = _ep_page_key(item)
+                    if key not in fb_seen_ids:
+                        fb_seen_ids.add(key)
+                        fb_page_new += 1
+                if fb_page_new == 0 and (fb_total is None or len(fb_seen_ids) < fb_total):
+                    fb_complete = False
+                    break
+                fb_fetched = len(fb_items)
+                fb_start += fb_fetched
+                if fb_total is not None and len(fb_seen_ids) >= fb_total:
+                    fb_complete = True
+                    break
+                if fb_fetched < SERIES_EPISODE_PAGE_LIMIT and fb_page_new > 0 and (fb_total is None or len(fb_seen_ids) >= fb_total):
+                    fb_complete = True
+                    break
+                if fb_page_new == 0:
+                    fb_complete = (fb_total is not None and len(fb_seen_ids) >= fb_total)
+                    break
+            if fb_got_valid:
+                raw_episodes = fb_episodes
+                if fb_total is not None:
+                    reported_total = fb_total
+                incomplete = not fb_complete
 
         episodes = normalize_and_dedupe_episodes(
             raw_episodes,
@@ -553,7 +650,164 @@ class EmbyConnectionAdapter:
             tmdb_id=cand_tmdb,
             episode_count=ep_count,
             episodes=episodes,
+            incomplete=incomplete,
         )
+
+    async def _try_json_dict(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict | None = None,
+    ) -> dict | None:
+        try:
+            return await self._get_json_dict(client, url, params=params, allow_404=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+
+    async def annotate_items(
+        self,
+        items: list[AnnotationQueryItem],
+    ) -> dict[str, AnnotationMatch]:
+        if self._closed:
+            raise RuntimeError('Connection adapter is closed')
+        if not items:
+            return {}
+        if self._client is not None:
+            return await self._annotate_with_client(self._client, items)
+        client = httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                                   timeout=REQUEST_TIMEOUT_SECONDS)
+        try:
+            return await self._annotate_with_client(client, items)
+        finally:
+            await _close(client, sys.exception())
+
+    async def _annotate_with_client(
+        self,
+        client: httpx.AsyncClient,
+        items: list[AnnotationQueryItem],
+    ) -> dict[str, AnnotationMatch]:
+        prefix = self._base_url if self._base_url.endswith('/emby') else f'{self._base_url}/emby'
+        items_url = f'{prefix}/Items'
+        search_cache: dict[tuple[str, str], list[dict]] = {}
+        search_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        episode_cache: dict[str, int | None] = {}
+        episode_locks: dict[str, asyncio.Lock] = {}
+        semaphore = asyncio.Semaphore(6)
+
+        async def cached_search(include_types: str, term: str) -> list[dict]:
+            cache_key = (include_types, term)
+            if cache_key in search_cache:
+                return search_cache[cache_key]
+            lock = search_locks.setdefault(cache_key, asyncio.Lock())
+            async with lock:
+                if cache_key in search_cache:
+                    return search_cache[cache_key]
+                payload = await self._try_json_dict(
+                    client,
+                    items_url,
+                    params={
+                        'Recursive': 'true',
+                        'SearchTerm': term,
+                        'IncludeItemTypes': include_types,
+                        'Fields': 'ProviderIds,OriginalTitle,ProductionYear,ParentId,ChildCount,RecursiveItemCount',
+                        'Limit': 20,
+                    },
+                )
+                raw_list = (payload.get('Items') or payload.get('items')) if isinstance(payload, dict) else None
+                entries = [entry for entry in raw_list if isinstance(entry, dict)] if isinstance(raw_list, list) else []
+                search_cache[cache_key] = entries
+                return entries
+
+        async def cached_episode_count(candidate: dict) -> int | None:
+            series_id = safe_identifier(candidate.get('Id') or candidate.get('id'))
+            if not series_id:
+                return None
+            if series_id in episode_cache:
+                return episode_cache[series_id]
+            lock = episode_locks.setdefault(series_id, asyncio.Lock())
+            async with lock:
+                if series_id in episode_cache:
+                    return episode_cache[series_id]
+                count: int | None = None
+                shows_payload = await self._try_json_dict(
+                    client,
+                    f"{prefix}/Shows/{quote(series_id, safe=':-_.~')}/Episodes",
+                    params={'StartIndex': 0, 'Limit': 1},
+                )
+                if isinstance(shows_payload, dict):
+                    total = coerce_optional_int(shows_payload.get('TotalRecordCount'))
+                    if total is not None and total >= 0:
+                        count = total
+                if count is None:
+                    fallback_payload = await self._try_json_dict(
+                        client,
+                        items_url,
+                        params={
+                            'ParentId': series_id,
+                            'Recursive': 'true',
+                            'IncludeItemTypes': 'Episode',
+                            'StartIndex': 0,
+                            'Limit': 1,
+                        },
+                    )
+                    if isinstance(fallback_payload, dict):
+                        total = coerce_optional_int(fallback_payload.get('TotalRecordCount'))
+                        if total is not None and total >= 0:
+                            count = total
+                if count is None:
+                    fb = coerce_optional_int(candidate.get('RecursiveItemCount'))
+                    if fb is not None and fb > 0:
+                        count = fb
+                episode_cache[series_id] = count
+                return count
+
+        async def inspect_one(item: AnnotationQueryItem) -> tuple[str, AnnotationMatch]:
+            terms = search_terms_for_item(item)
+            if not terms:
+                return item.match_key, AnnotationMatch(matched=False, episode_count=None)
+            include_types = (
+                'Movie' if item.media_type == 'movie'
+                else ('Series' if item.media_type == 'tv' else 'Movie,Series')
+            )
+            async with semaphore:
+                candidates: list[dict] = []
+                seen_ids: set[str] = set()
+                for term in terms:
+                    for cand in await cached_search(include_types, term):
+                        cid = str(cand.get('Id') or cand.get('id') or extract_candidate_tmdb_id(cand) or len(candidates))
+                        if cid not in seen_ids:
+                            seen_ids.add(cid)
+                            candidates.append(cand)
+                matched_cand = None
+                if item.tmdb_id:
+                    for cand in candidates:
+                        if extract_candidate_tmdb_id(cand) == item.tmdb_id and candidate_matches_item(cand, item):
+                            matched_cand = cand
+                            break
+                if matched_cand is None:
+                    for cand in candidates:
+                        if candidate_matches_item(cand, item):
+                            matched_cand = cand
+                            break
+                if matched_cand is None:
+                    return item.match_key, AnnotationMatch(matched=False, episode_count=None)
+                effective_kind = item.media_type or candidate_type_kind(matched_cand)
+                ep_count = await cached_episode_count(matched_cand) if effective_kind == 'tv' else None
+                return item.match_key, AnnotationMatch(matched=True, episode_count=ep_count)
+
+        outcomes = await asyncio.gather(*(inspect_one(item) for item in items), return_exceptions=True)
+        results: dict[str, AnnotationMatch] = {}
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                continue
+            key, match = outcome
+            results[key] = match
+        return results
 
 
 async def refresh_library(config: dict[str, str], library_id: str | None = None, *,
@@ -570,7 +824,7 @@ class EmbyPlugin:
     id = 'emby'
     name = 'Emby'
     kind = 'media_server'
-    version = '1.0.2'
+    version = '1.0.3'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music')
@@ -582,6 +836,7 @@ class EmbyPlugin:
         {'key': 'api_key', 'label': 'API Key', 'type': 'password', 'default': '', 'sensitive': True},
     )
     library_total_kind = 'reported'
+    annotation_legacy_group = 'emby'
 
     @staticmethod
     def validate_config(config):
@@ -628,3 +883,7 @@ class EmbyPlugin:
     @staticmethod
     def series_episodes_adapter(base_url, api_key):
         return EmbyConnectionAdapter(base_url, api_key)
+
+    @staticmethod
+    def annotation_adapter(base_url, api_key, *, client=None):
+        return EmbyConnectionAdapter(base_url, api_key, client=client)

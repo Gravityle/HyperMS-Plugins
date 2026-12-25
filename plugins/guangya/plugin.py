@@ -2580,7 +2580,8 @@ async def _resolve_guangya_share_resource(
     user_agent: str | None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[FileResource, int]:
-    token, _ = parse_and_normalize_guangya_cookie(credential)
+    norm_cookie, _ = parse_and_normalize_guangya_cookie(credential)
+    token = _extract_access_token(norm_cookie)
     raw_fid = global_numeric_mapper.from_numeric_id(file_id)
     ua = playback_user_agent(user_agent) if user_agent else DEFAULT_USER_AGENT
     owner = _ClientOwner(client, transport=transport)
@@ -4281,7 +4282,7 @@ class GuangyaPlugin:
     id = 'guangya'
     name = '光鸭网盘'
     kind = 'drive_adapter'
-    version = '1.1.7'
+    version = '1.1.9'
     type_contract_version = 1
     sdk_version = 1
     content_types = ('video', 'anime', 'music', 'novel', 'book')

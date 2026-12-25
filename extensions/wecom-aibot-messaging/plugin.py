@@ -280,14 +280,31 @@ async def send_wecom(bot_id, secret, chat_id, body, *, factory=None):
     client.on('error', lambda *_: None)
     try:
         await connect_wecom(client)
-        ack = await asyncio.wait_for(client.send_message(chat_id, body), 12)
-        if not isinstance(ack, dict) or ack.get('errcode') != 0:
-            raise AppError('企微机器人未确认发送成功', 502)
+        try:
+            ack = await asyncio.wait_for(client.send_message(chat_id, body), 12)
+        except TimeoutError:
+            err = AppError('企微机器人请求发送后超时，结果未知，已停止重试以避免重复发送', 502, 'ExternalServiceError')
+            err.delivery_uncertain = True
+            raise err from None
+        ack_errcode = ack.get('errcode') if isinstance(ack, dict) else None
+        if not isinstance(ack, dict) or type(ack_errcode) is not int:
+            err = AppError('企微机器人未确认发送成功', 502, 'ExternalServiceError')
+            err.delivery_uncertain = True
+            raise err
+        if ack_errcode != 0:
+            err = AppError(f'企微机器人发送失败：errcode={ack_errcode}', 502, 'ExternalServiceError')
+            err.delivery_uncertain = False
+            err.allow_text_fallback = True
+            raise err
         return {'ok': True, 'sent': True, 'channel': 'wecom_aibot', 'mode': 'websocket', 'message': '已发送到机器人会话'}
     except asyncio.CancelledError:
         raise
+    except AppError:
+        raise
     except Exception:
-        raise AppError('企微机器人发送失败，请检查会话和连接配置', 502) from None
+        err = AppError('企微机器人发送失败，请检查会话和连接配置', 502, 'ExternalServiceError')
+        err.delivery_uncertain = True
+        raise err from None
     finally:
         await close_wecom(client)
 
@@ -588,6 +605,24 @@ class WeComAiBotRuntime:
                     raise
                 backoff = min(30.0, backoff * 2.0)
 
+def _classify_http_send_failure(err: AppError, status_code: int, *, uncertain_on_200: bool = False) -> AppError:
+    err.upstream_status = status_code
+    if status_code >= 500 or (200 <= status_code < 300 and status_code != 200) or (300 <= status_code < 400):
+        err.delivery_uncertain = True
+    elif 400 <= status_code < 500:
+        if status_code in {401, 403, 404, 429}:
+            err.allow_text_fallback = False
+        else:
+            err.delivery_uncertain = False
+            err.allow_text_fallback = True
+    elif uncertain_on_200:
+        err.delivery_uncertain = True
+    else:
+        err.delivery_uncertain = False
+        err.allow_text_fallback = True
+    return err
+
+
 @rich_text_fallback
 async def send_wecom_aibot_message(*, webhook_url: str='', bot_id: str='', secret: str='', chat_id: str='', sdk_factory=None, title: str='HyperMS 通知测试', body: str='这是一条来自 HyperMS 的企微智能机器人测试消息。', image_url: str | None=None, link_url: str | None=None, api_base: str=DEFAULT_WECHAT_API_BASE, proxy_url: str | None=None, client: httpx.AsyncClient | None=None, transport: httpx.AsyncBaseTransport | None=None) -> dict[str, Any]:
     clean_webhook = _clean_str(webhook_url, field_name='webhook_url', max_len=2048)
@@ -637,15 +672,35 @@ async def send_wecom_aibot_message(*, webhook_url: str='', bot_id: str='', secre
             resp = await http.post(target_url, json=req_json, headers=headers)
         except httpx.HTTPError as exc:
             detail = sanitize_error_text(exc, secrets=secrets_list)
-            raise AppError(f'企微智能机器人请求失败：{detail}', 502, 'ExternalServiceError') from None
+            err = AppError(f'企微智能机器人请求失败：{detail}', 502, 'ExternalServiceError')
+            err.delivery_uncertain = True
+            raise err from None
+    if resp.status_code != 200:
+        detail = ''
+        try:
+            err_data = resp.json()
+            if isinstance(err_data, dict):
+                detail = str(err_data.get('errmsg') or '')
+        except ValueError:
+            detail = ''
+        errmsg = sanitize_error_text(detail or f'HTTP {resp.status_code}', secrets=secrets_list)
+        err = AppError(f'企微智能机器人发送失败：{errmsg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code)
     try:
         data = resp.json()
     except ValueError:
-        data = {}
-    errcode = data.get('errcode', 0) if isinstance(data, dict) else 0
-    if resp.status_code >= 400 or errcode not in (0, None):
-        errmsg = sanitize_error_text(data.get('errmsg') if isinstance(data, dict) else f'HTTP {resp.status_code}', secrets=secrets_list)
-        raise AppError(f'企微智能机器人发送失败：{errmsg}', 502, 'ExternalServiceError')
+        err = AppError('企微智能机器人响应不是有效 JSON，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True) from None
+    if not isinstance(data, dict):
+        err = AppError('企微智能机器人响应格式无效，无法确认发送成功', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=True)
+    errcode = data.get('errcode')
+    if type(errcode) is not int or errcode != 0:
+        is_uncertain = 'errcode' not in data or type(errcode) is not int
+        err_text = data.get('errmsg') or ('缺少业务成功码 errcode' if 'errcode' not in data else f'errcode={errcode!r}')
+        errmsg = sanitize_error_text(err_text, secrets=secrets_list)
+        err = AppError(f'企微智能机器人发送失败：{errmsg}', 502, 'ExternalServiceError')
+        raise _classify_http_send_failure(err, resp.status_code, uncertain_on_200=is_uncertain)
     return {'channel': 'wecom_aibot', 'ok': True, 'sent': True, 'mode': mode, 'message': '企微智能机器人测试消息发送成功'}
 
 class Transport:

@@ -26,7 +26,7 @@
       "id": "tmdb",
       "name": "TMDB",
       "kind": "poster_source",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "path": "plugins/tmdb",
       "description": "TMDB 推荐列表与影视元数据只读适配器",
       "content_types": [
@@ -43,7 +43,7 @@
       "id": "pansou",
       "name": "盘搜",
       "kind": "resource_source",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "path": "plugins/pansou",
       "description": "PanSou 网盘及磁力/ED2K 资源聚合搜索源",
       "content_types": [
@@ -76,7 +76,7 @@
       "id": "emby",
       "name": "Emby",
       "kind": "media_server",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "path": "plugins/emby",
       "description": "Emby 媒体服务器连接、媒体库与计数适配器",
       "content_types": [
@@ -93,7 +93,7 @@
       "id": "jellyfin",
       "name": "Jellyfin",
       "kind": "media_server",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "path": "plugins/jellyfin",
       "description": "Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器",
       "content_types": [
@@ -110,7 +110,7 @@
       "id": "feiniu",
       "name": "飞牛影视",
       "kind": "media_server",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "path": "plugins/feiniu",
       "description": "飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器",
       "content_types": [
@@ -126,7 +126,7 @@
       "id": "jiyingshi",
       "name": "极影视",
       "kind": "media_server",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "path": "plugins/jiyingshi",
       "description": "极影视（UGREEN/NAS 极空间影视服务）连接与媒体库适配器",
       "content_types": [
@@ -142,9 +142,9 @@
       "id": "p115",
       "name": "115网盘",
       "kind": "drive_adapter",
-      "version": "1.1.10",
+      "version": "1.1.11",
       "path": "plugins/p115",
-      "description": "115 网盘扫码登录、目录读取与全量索引、分享转存与链接识别适配器",
+      "description": "115 网盘扫码登录、目录读取与全量索引、分享转存、文件搬家与链接识别适配器",
       "content_types": [
         "video",
         "anime",
@@ -163,7 +163,6 @@
         "drive_login",
         "link_recognition",
         "linked_share_read",
-        "share_update_watch",
         "owned_file_resource",
         "peer_files",
         "peer_move",
@@ -175,9 +174,9 @@
       "id": "quark",
       "name": "夸克网盘",
       "kind": "drive_adapter",
-      "version": "1.1.7",
+      "version": "1.1.9",
       "path": "plugins/quark",
-      "description": "夸克网盘扫码登录、目录浏览、分享只读、转存与链接识别适配器",
+      "description": "夸克网盘扫码登录、目录浏览、分享只读、转存、文件搬家与链接识别适配器",
       "content_types": [
         "video",
         "anime",
@@ -205,9 +204,9 @@
       "id": "guangya",
       "name": "光鸭网盘",
       "kind": "drive_adapter",
-      "version": "1.1.7",
+      "version": "1.1.9",
       "path": "plugins/guangya",
-      "description": "光鸭网盘目录读取、分享浏览、转存与链接识别适配器",
+      "description": "光鸭网盘目录读取、分享浏览、转存、文件搬家与链接识别适配器",
       "content_types": [
         "video",
         "anime",
@@ -235,7 +234,7 @@
       "id": "qbittorrent",
       "name": "qBittorrent",
       "kind": "downloader_adapter",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "path": "plugins/qbittorrent",
       "description": "qBittorrent 下载器连接校验、任务队列控制、下载目录读取与磁力/种子推送适配器",
       "content_types": [
