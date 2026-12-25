@@ -2,14 +2,15 @@
 
 HyperMS 官方独立插件源码与插件开发文档仓库。所有插件均基于 **HyperMS Plugin SDK v1（`sdk_version = 1`）** 开发，支持通过根目录声明文件 `hyperms-plugins.json` 在 HyperMS 后台一键识别、校验、安装、原地热升级与零残留卸载。
 
-## 1. 官方标准插件清单（`plugins/`，共 12 个）
+> 说明：Telegram、企业微信应用、企业微信智能机器人与飞书 4 个消息接入通道已内置于 HyperMS 核心，不再作为独立插件分发。TMDB 插件同时包含推荐海报源与元数据刮削能力。
+
+## 1. 官方标准插件清单（`plugins/`，共 11 个）
 
 | 插件 ID | 名称 | 类型 | 版本 | 源码目录 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `douban` | 豆瓣 | `poster_source`（海报来源） | `1.0.0` | [`plugins/douban`](plugins/douban) | 豆瓣热门电影、剧集、综艺与片单推荐来源 |
-| `tmdb` | TMDB | `poster_source`（海报来源） | `1.0.4` | [`plugins/tmdb`](plugins/tmdb) | TMDB 推荐列表与影视元数据只读适配器 |
+| `tmdb` | TMDB | `poster_source`（海报来源 · 元数据刮削） | `1.0.4` | [`plugins/tmdb`](plugins/tmdb) | TMDB 推荐列表与影视元数据只读适配器（推荐源 + 刮削二合一） |
 | `pansou` | 盘搜 | `resource_source`（数据搜索源） | `1.0.2` | [`plugins/pansou`](plugins/pansou) | PanSou 网盘及磁力/ED2K 资源聚合搜索源 |
-| `torznab_pt` | Torznab / PT 站点 | `resource_source`（数据搜索源） | `1.0.0` | [`plugins/torznab_pt`](plugins/torznab_pt) | Torznab / PT 站点种子与磁力聚合资源搜索源（支持延迟载荷交付） |
 | `emby` | Emby | `media_server`（媒体服务器） | `1.0.3` | [`plugins/emby`](plugins/emby) | Emby 媒体服务器连接、媒体库与计数适配器 |
 | `jellyfin` | Jellyfin | `media_server`（媒体服务器） | `1.0.3` | [`plugins/jellyfin`](plugins/jellyfin) | Jellyfin v12.2 媒体服务器连接、媒体库与计数适配器 |
 | `feiniu` | 飞牛影视 | `media_server`（媒体服务器） | `1.0.3` | [`plugins/feiniu`](plugins/feiniu) | 飞牛影视（fnOS Trim Media）媒体服务器连接、媒体库与计数适配器 |
@@ -19,15 +20,11 @@ HyperMS 官方独立插件源码与插件开发文档仓库。所有插件均基
 | `guangya` | 光鸭网盘 | `drive_adapter`（网盘适配器） | `1.1.9` | [`plugins/guangya`](plugins/guangya) | 光鸭网盘目录读取、分享浏览、转存与链接识别适配器 |
 | `qbittorrent` | qBittorrent | `downloader_adapter`（下载器） | `1.0.1` | [`plugins/qbittorrent`](plugins/qbittorrent) | qBittorrent 下载器连接校验、任务队列控制、下载目录读取与磁力/种子推送 |
 
-## 2. 官方扩展插件清单（`extensions/`，共 5 个）
+## 2. 官方扩展插件清单（`extensions/`，共 1 个）
 
 | 插件 ID | 名称 | 类型 | 版本 | 源码目录 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `telegram-user` | Telegram 个人号 | `resource_source`（数据搜索源） | `1.0.0` | [`extensions/telegram-user`](extensions/telegram-user) | 个人号扫码与两步验证，搜索已加入广播频道帖子中的网盘、磁力和 ED2K 资源 |
-| `telegram-messaging` | Telegram 消息接入 | `messaging_adapter`（消息接入） | `1.0.0` | [`extensions/telegram-messaging`](extensions/telegram-messaging) | 独立消息接入：机器人回调、会话回复、通知及按需长连接 |
-| `wechat-messaging` | 企业微信应用消息接入 | `messaging_adapter`（消息接入） | `1.0.0` | [`extensions/wechat-messaging`](extensions/wechat-messaging) | 独立消息接入：企业微信应用回调、会话回复与通知推送 |
-| `wecom-aibot-messaging` | 企业微信智能机器人消息接入 | `messaging_adapter`（消息接入） | `1.0.0` | [`extensions/wecom-aibot-messaging`](extensions/wecom-aibot-messaging) | 独立消息接入：智能机器人长连接与消息交互 |
-| `feishu-messaging` | 飞书消息接入 | `messaging_adapter`（消息接入） | `1.0.0` | [`extensions/feishu-messaging`](extensions/feishu-messaging) | 独立消息接入：飞书机器人长连接、会话回复与通知 |
 
 ## 3. 在 HyperMS 中直接导入
 
@@ -48,7 +45,7 @@ HyperMS 官方独立插件源码与插件开发文档仓库。所有插件均基
 
 ## 5. 仓库目录结构
 
-- `hyperms-plugins.json`：仓库根目录强制声明文件（定义全部 17 个插件的 ID、名称、类型、版本号及相对路径）。
-- `plugins/<plugin_id>/`：官方标准插件源码（含 `manifest.json`、`plugin.py` 及可选 `modules/*.py`、`README.md`）。
-- `extensions/<plugin_id>/`：可选扩展插件源码（含 Telegram 个人号与四平台消息接入）。
+- `hyperms-plugins.json`：仓库根目录强制声明文件（定义全部 12 个插件的 ID、名称、类型、版本号及相对路径）。
+- `plugins/<plugin_id>/`：官方标准插件源码（共 11 个，含 `manifest.json`、`plugin.py` 及可选 `modules/*.py`、`README.md`）。
+- `extensions/<plugin_id>/`：可选扩展插件源码（共 1 个，Telegram 个人号）。
 - `docs/`：HyperMS SDK v1 插件开发规范、领域合同与示例包。

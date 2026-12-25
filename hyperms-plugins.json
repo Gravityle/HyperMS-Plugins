@@ -258,28 +258,6 @@
       ]
     },
     {
-      "id": "torznab_pt",
-      "name": "Torznab / PT 站点",
-      "kind": "resource_source",
-      "version": "1.0.0",
-      "path": "plugins/torznab_pt",
-      "description": "Torznab / PT 站点种子与磁力聚合资源搜索源（支持延迟载荷交付）",
-      "content_types": [
-        "video",
-        "anime",
-        "music",
-        "book"
-      ],
-      "resource_types": [
-        "torrent",
-        "magnet"
-      ],
-      "capabilities": [
-        "resource_search",
-        "host_http"
-      ]
-    },
-    {
       "id": "telegram-user",
       "name": "Telegram 个人号",
       "kind": "resource_source",
@@ -311,82 +289,6 @@
       ],
       "path": "extensions/telegram-user",
       "description": "个人号扫码与两步验证，搜索已加入广播频道帖子中的网盘、磁力和 ED2K 资源"
-    },
-    {
-      "id": "telegram-messaging",
-      "name": "Telegram 消息接入",
-      "kind": "messaging_adapter",
-      "version": "1.0.0",
-      "content_types": [
-        "video",
-        "anime",
-        "music",
-        "novel",
-        "book"
-      ],
-      "resource_types": [],
-      "capabilities": [
-        "message_transport"
-      ],
-      "path": "extensions/telegram-messaging",
-      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
-    },
-    {
-      "id": "wechat-messaging",
-      "name": "企业微信应用消息接入",
-      "kind": "messaging_adapter",
-      "version": "1.0.0",
-      "content_types": [
-        "video",
-        "anime",
-        "music",
-        "novel",
-        "book"
-      ],
-      "resource_types": [],
-      "capabilities": [
-        "message_transport"
-      ],
-      "path": "extensions/wechat-messaging",
-      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
-    },
-    {
-      "id": "wecom-aibot-messaging",
-      "name": "企业微信智能机器人消息接入",
-      "kind": "messaging_adapter",
-      "version": "1.0.0",
-      "content_types": [
-        "video",
-        "anime",
-        "music",
-        "novel",
-        "book"
-      ],
-      "resource_types": [],
-      "capabilities": [
-        "message_transport"
-      ],
-      "path": "extensions/wecom-aibot-messaging",
-      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
-    },
-    {
-      "id": "feishu-messaging",
-      "name": "飞书消息接入",
-      "kind": "messaging_adapter",
-      "version": "1.0.0",
-      "content_types": [
-        "video",
-        "anime",
-        "music",
-        "novel",
-        "book"
-      ],
-      "resource_types": [],
-      "capabilities": [
-        "message_transport"
-      ],
-      "path": "extensions/feishu-messaging",
-      "description": "独立消息接入：机器人回调、会话回复、通知及按需长连接；不内置平台 SDK。"
     }
   ]
 }
